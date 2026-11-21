@@ -57,7 +57,10 @@ def evaluate_qwen(dataset,out,qwen_python,adapter=None,config="configs/qwen/infe
                     requests.append(dict(case_id=row["case_id"]+"_soft_"+change,payload=row["input"],mode="claims",
                                          soft_cache=row.get("soft_cache"),soft_intervention=change))
         try:
-            process=subprocess.run([qwen_python,"scripts/qwen_claim_worker.py"],input=json.dumps(dict(device=device,config=current,requests=requests)),
+            progress_file=str(out)+f".{condition}.progress.jsonl"
+            Path(progress_file).parent.mkdir(parents=True,exist_ok=True)
+            Path(progress_file).write_text("")
+            process=subprocess.run([qwen_python,"scripts/qwen_claim_worker.py"],input=json.dumps(dict(device=device,config=current,requests=requests,progress_file=progress_file)),
                                    text=True,capture_output=True,timeout=max(1800,len(requests)*600),check=True)
             response=json.loads(process.stdout);condition_status[condition]="executed"
         except (subprocess.SubprocessError,OSError,ValueError) as error:

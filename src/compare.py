@@ -122,7 +122,9 @@ def compare_songs(a, b, backend, threshold=.8, top_k=20, weights=None, min_cover
                              structure_context=dict(a=_contexts(a, ai), b=_contexts(b, bi),
                                                     a_status=a["structure"]["status"], b_status=b["structure"]["status"],
                                                     role="context_only_not_similarity_evidence")))
-    return dict(evidence=evidence, factor_weights=weights, threshold=threshold,
+    from .song_scope import scan_statistics
+    full_scan=scan_statistics(a,b,scores,masks,combined,threshold,min_coverage)
+    return dict(evidence=evidence, factor_weights=weights, threshold=threshold,full_song_scan=full_scan,
                 backend_identity=backend.metadata(),
                 min_window_coverage=min_coverage,
                 total_window_pairs=int(np.prod(shape)), score_semantics="raw_cosine_not_probability",

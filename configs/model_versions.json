@@ -29,6 +29,12 @@
     "license": "apache-2.0",
     "local_dir": "models/qwen"
   },
+  "qwen4b": {
+    "repo_id": "Qwen/Qwen3.5-4B",
+    "revision": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+    "license": "apache-2.0",
+    "local_dir": "models/qwen4b"
+  },
   "songformer_aux_config": {
     "repo_id": "facebook/wav2vec2-conformer-rope-large-960h-ft",
     "revision": "6b36ef01c6443c67ae7ed0822876d091ab50e4aa",

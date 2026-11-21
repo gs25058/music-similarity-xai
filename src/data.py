@@ -31,6 +31,20 @@ def split_originals(ids, seed=42):
             for i, sid in enumerate(ids)}
 
 
+# Same composition under two POP909 IDs (index.xlsx: "一剪梅" and "一剪梅 DJ费玉清";
+# full-song score-oracle similarity 1.0 on every factor, results/data_generation_20261116).
+KNOWN_DUPLICATES = {"pop909_018": "pop909_017"}
+
+
+def apply_duplicate_groups(membership, duplicates=KNOWN_DUPLICATES):
+    """Move each known duplicate into its canonical song's split (post-hoc, so other IDs keep their split)."""
+    out = dict(membership)
+    for duplicate, canonical in duplicates.items():
+        if duplicate in out and canonical in out:
+            out[duplicate] = out[canonical]
+    return out
+
+
 def note_dict(note):
     return dict(start=float(note.start), end=float(note.end), pitch=int(note.pitch), velocity=int(note.velocity))
 
@@ -198,26 +212,54 @@ def render(record, sr=24000):
     return np.clip(x, -.98, .98)
 
 
-def chord_classes(chord):
+# Chord label vocabulary shared by training labels, the model head and the score oracle.
+# v2 (2026-11-16): six triad families; 7th/6th/9th chords reduce to their triad and
+# inversions are ignored. v1 had maj/min/dim/aug only and dropped ~17% of POP909 chords.
+CHORD_QUALITIES = ("maj", "min", "dim", "aug", "sus2", "sus4")
+QUALITY_TONES = ((0, 4, 7), (0, 3, 7), (0, 3, 6), (0, 4, 8), (0, 2, 7), (0, 5, 7))
+NO_CHORD_ROOT, NO_CHORD_QUALITY = 12, len(CHORD_QUALITIES)
+CHORD_VOCABULARY = "triad_family_v2:root12+N,quality=" + ",".join(CHORD_QUALITIES) + "+N"
+_ROOTS = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+_FAMILY_PREFIXES = (("hdim", 2), ("dim", 2), ("aug", 3), ("sus2", 4), ("sus4", 5), ("min", 1), ("maj", 0),
+                    ("7", 0), ("9", 0), ("11", 0), ("13", 0), ("6", 0))
+
+
+def parse_chord(chord):
+    """(root 0-11 or 12=N, quality index, reduced) or None when unparseable/masked.
+
+    ``reduced`` is True when an extension (7th, 6th, 9th, ...) was dropped to reach
+    the triad family; such chords supervise root/quality but not the chroma template.
+    """
     if chord.get("masked"):
         return None
     if "root" in chord:
-        return int(chord["root"]), int(chord["quality"])
+        return int(chord["root"]) % 12, int(chord["quality"]), False
     symbol = chord.get("symbol", "")
     if symbol == "N":
-        return 12, 4
-    roots = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
-    parts = symbol.split(":")
-    root = parts[0]
-    if not root or root[0] not in roots:
+        return NO_CHORD_ROOT, NO_CHORD_QUALITY, False
+    if not symbol or symbol[0] not in _ROOTS:
         return None
+    root, _, quality = symbol.partition(":")
     accidental = root[1:]
     if accidental not in ("", "b", "#"):
         return None
-    pc = (roots[root[0]] + {"": 0, "b": -1, "#": 1}[accidental]) % 12
-    quality = parts[1].split("/")[0] if len(parts)>1 else "maj"
-    mapping = {"maj": 0, "min": 1, "dim": 2, "aug": 3}
-    return (pc, mapping[quality]) if quality in mapping else None
+    pc = (_ROOTS[root[0]] + {"": 0, "b": -1, "#": 1}[accidental]) % 12
+    quality = (quality or "maj").split("/")[0]
+    for prefix, index in _FAMILY_PREFIXES:
+        if quality.startswith(prefix):
+            return pc, index, quality != prefix or prefix in ("hdim", "7", "9", "11", "13", "6")
+    return None
+
+
+def chord_classes(chord):
+    """(root, quality) class indices for training labels; see CHORD_VOCABULARY."""
+    parsed = parse_chord(chord)
+    return parsed[:2] if parsed else None
+
+
+def chord_symbol(root, quality):
+    names = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
+    return "N" if root >= 12 else f"{names[root % 12]}:{CHORD_QUALITIES[quality]}"
 
 
 def frame_labels(record, start, total_frames, valid):
@@ -269,25 +311,47 @@ def frame_labels(record, start, total_frames, valid):
     if record.get("beats"):
         labels["beat_mask"][:] = valid
     for chord in record.get("chords", []):
-        parsed = chord_classes(chord)
+        parsed = parse_chord(chord)
         if parsed:
+            root, quality, reduced = parsed
             mask = (times >= chord["start"]) & (times < chord["end"]) & valid
-            for task, value in zip(("chord_root", "chord_quality"), parsed):
+            for task, value in zip(("chord_root", "chord_quality"), (root, quality)):
                 labels[task][mask] = value
                 labels[task+"_mask"][mask] = True
-            root, quality = parsed
-            if root < 12 and quality < 4:
+            # A reduced chord (e.g. min7) keeps the note-based chroma: the triad template would erase its 7th.
+            if root < NO_CHORD_ROOT and quality < NO_CHORD_QUALITY and not reduced:
                 labels["chroma"][mask] = 0
-                intervals = ((0, 4, 7), (0, 3, 7), (0, 3, 6), (0, 4, 8))[quality]
+                intervals = QUALITY_TONES[quality]
                 for pc in intervals:
                     labels["chroma"][mask, (root+pc) % 12] = 1
                 labels["chroma_mask"][mask] = True
     return labels
 
 
-def materialize_record(record, root, name):
+def materialize_record(record, root, name, renderer=None, spec=None):
+    """Write <name>.wav and <name>.json. Without a renderer (or with the oscillator) output is unchanged."""
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
-    sf.write(root/(name+".wav"), render(record), 24000)
+    if renderer is None or renderer.engine == "oscillator":
+        audio = render(record)
+    else:
+        record = {**record, "render": spec}
+        audio = renderer.render(record, spec, root)
+    sf.write(root/(name+".wav"), audio, 24000)
     save_json(root/(name+".json"), record)
-    return dict(audio=str((root/(name+".wav")).resolve()), annotation=str((root/(name+".json")).resolve()))
+    out = dict(audio=str((root/(name+".wav")).resolve()), annotation=str((root/(name+".json")).resolve()))
+    if spec is not None:
+        out["render"] = spec
+    return out
+
+
+# Timbre policy: same music -> different sound; different music -> same sound (render.Renderer).
+DIFFERENT_TIMBRE_KINDS = ("transpose", "tempo", "instrument")
+
+
+def variant_spec(renderer, base, name, split, kind, rng_value=None):
+    if renderer is None or renderer.engine == "oscillator":
+        return None
+    if kind in DIFFERENT_TIMBRE_KINDS or (kind == "disguise" and rng_value is not None and rng_value < .5):
+        return renderer.spec_for(name, split, differ_from=base.get("render"))
+    return renderer.spec_for(name, split, like=base.get("render"))

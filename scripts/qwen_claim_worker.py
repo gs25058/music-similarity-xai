@@ -17,8 +17,9 @@ def run_requests(request):
     import torch
     cfg=request.get("config",{});dec=cfg.get("decoding",{})
     from src.evidence import file_digest
-    implementation={k:file_digest(p) for k,p in dict(decoder="scripts/qwen_decoding.py",protocol="src/qwen_protocol.py",validator="src/claims.py").items()}
-    model,processor,load_meta=load_qwen(request.get("device","cpu"),cfg.get("adapter"))
+    implementation={k:file_digest(p) for k,p in dict(decoder="scripts/qwen_decoding.py",protocol="src/qwen_protocol.py",
+        validator="src/claims.py",song_reasoning="src/song_reasoning.py",song_scope="src/song_scope.py").items()}
+    model,processor,load_meta=load_qwen(request.get("device","cpu"),cfg.get("adapter"),model_key=cfg.get("model_key"))
     connector=None
     if cfg.get("soft_tokens"):
         from src.soft_tokens import load_connector
@@ -49,6 +50,9 @@ def run_requests(request):
                     schema=dict(type="object",properties=dict(judgment=dict(type="string",enum=["high_similarity","review","low_similarity","insufficient_evidence"]),
                         evidence_ids=dict(type="array",items=dict(type="string",enum=ids or ["unused"]),maxItems=len(ids)),
                         explanation=dict(type="string",minLength=1,maxLength=400)),required=["judgment","evidence_ids","explanation"],additionalProperties=False)
+                elif payload.get("protocol")=="song_reasoning_v1":
+                    from src.song_reasoning import song_response_schema
+                    schema=song_response_schema(payload,dec.get("max_claims",10))
                 else:schema=response_schema(payload,dec.get("max_claims",4))
                 prefix=build_schema_decoder(data,schema,dec.get("prose_filter","korean"))
                 if dec.get("no_repeat_ngram",0):processors=[ExplanationNoRepeat(prefix,inputs["input_ids"].shape[-1],dec["no_repeat_ngram"])]
@@ -86,6 +90,9 @@ def run_requests(request):
                     from src.judge import validate_judgment
                     validate_judgment(value,item["legacy_input"])
                     validation=dict(valid=True,automatic_errors=[],claims=[],semantic_accuracy="not_measured_by_automatic_validation")
+                elif payload.get("protocol")=="song_reasoning_v1":
+                    from src.song_reasoning import validate_song_response
+                    validation=validate_song_response(value,payload)
                 else:validation=validate_claim_response(value,payload)
             except json.JSONDecodeError as error:
                 value=None;validation=dict(valid=False,automatic_errors=[dict(code="json_parse_failure",detail=str(error))],claims=[])
@@ -108,6 +115,11 @@ def run_requests(request):
         results[-1]["metadata"]["generation_stop"]=generation_stop_args(processor)
         results[-1]["metadata"]["rendered_prompt_sha256"]=rendered_prompt_sha256
         results[-1]["metadata"]["implementation_sha256"]=implementation
+        if request.get("progress_file"):
+            progress=Path(request["progress_file"])
+            progress.parent.mkdir(parents=True,exist_ok=True)
+            with progress.open("a") as stream:
+                stream.write(json.dumps(results[-1],ensure_ascii=False)+"\n")
     return dict(results=results,load=load_meta,tokenizer_cache_seconds=cache_seconds)
 
 

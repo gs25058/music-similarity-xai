@@ -41,5 +41,8 @@ def prompt_content(payload):
 
 
 def messages_for(payload):
+    if payload.get("protocol")=="song_reasoning_v1":
+        from .song_reasoning import reasoning_messages
+        return reasoning_messages(payload)
     return [{"role":"system","content":[{"type":"text","text":CLAIM_PROMPT}]},
             {"role":"user","content":[{"type":"text","text":prompt_content(payload)}]}]

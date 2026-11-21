@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from .audio import Window
-from .data import frame_labels, save_json
+from .data import CHORD_VOCABULARY, frame_labels, save_json
 from .features import FACTORS, FPS, INPUT_DIM, frame_features
 from .model import OUTPUTS, FactorModel, masked_prediction_loss, pair_loss
 
@@ -85,6 +85,8 @@ def train(manifest_path, out, backbone="mert95", epochs=2, batch_size=4, lr=.001
         initial = torch.load(init_checkpoint, map_location=device, weights_only=True)
         if initial["metadata"]["backbone"] != backbone:
             raise ValueError("Checkpoint backbone mismatch")
+        if initial["metadata"].get("chord_vocabulary") != CHORD_VOCABULARY:
+            raise ValueError("Initial checkpoint uses an older chord vocabulary; its harmony head cannot be reused")
         model.load_state_dict(initial["state_dict"], strict=True)
         if encoder and "encoder_state_dict" in initial:
             encoder.model.load_state_dict(initial["encoder_state_dict"], strict=True)
@@ -209,7 +211,7 @@ def train(manifest_path, out, backbone="mert95", epochs=2, batch_size=4, lr=.001
                             trained_prediction_tasks=trained_tasks, trained_factors=trained_factors,
                             trainable_encoder_blocks=[10, 11] if unfreeze_last else [],
                             trainable_encoder_parameters=sum(p.numel() for p in encoder.parameters() if p.requires_grad) if encoder else 0,
-                            torch_version=str(torch.__version__),
+                            torch_version=str(torch.__version__), chord_vocabulary=CHORD_VOCABULARY,
                             model_versions=json.loads(Path("configs/model_versions.json").read_text()) if encoder else {})
             checkpoint = dict(config=model.config, state_dict=model.state_dict(), metadata=metadata)
             if encoder and unfreeze_last:

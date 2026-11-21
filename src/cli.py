@@ -24,6 +24,11 @@ def main():
     synth.add_argument("--out", default="data/synthetic")
     synth.add_argument("--originals", type=int, default=12)
     synth.add_argument("--seed", type=int, default=42)
+    synth.add_argument("--disguise-levels", type=float, nargs="*", default=[],
+                       help="Add one simulated-plagiarism pair per level in [0,1] for every original")
+    synth.add_argument("--heldout-family", help="Operator family used only for test originals")
+    synth.add_argument("--renderer", choices=["oscillator", "fluidsynth"], default="oscillator",
+                       help="fluidsynth: GM soundfonts, test soundfont held out, label-decorrelated timbre")
     compare = commands.add_parser("compare")
     compare.add_argument("a")
     compare.add_argument("b")
@@ -71,6 +76,11 @@ def main():
     prepare.add_argument("--out", required=True)
     prepare.add_argument("--max-originals", type=int, default=0)
     prepare.add_argument("--max-segments", type=int, default=0)
+    prepare.add_argument("--mined-negatives", type=int, default=0,
+                         help="Cross-song same-progression/different-melody pairs to mine and render")
+    prepare.add_argument("--disguise-levels", type=float, nargs="*", default=[],
+                         help="Simulated-plagiarism ladder per crop; targets use corpus-relative cut-offs")
+    prepare.add_argument("--renderer", choices=["oscillator", "fluidsynth"], default="oscillator")
     prepare.add_argument("--seed", type=int, default=42)
     args = vars(p.parse_args())
     command = args.pop("command")

@@ -17,12 +17,12 @@ def response_encoding(tokenizer,target,supervision):
     text=json.dumps(target,ensure_ascii=False,separators=(",",":"))
     encoded=tokenizer(text,add_special_tokens=False,return_offsets_mapping=True)
     spans={}
-    for field in ("claims","verdict","explanation"):
+    for field in target:
         prefix='"'+field+'":';start=text.index(prefix)
-        later=[text.find(',"'+other+'":',start+len(prefix)) for other in ("claims","verdict","explanation") if other!=field]
+        later=[text.find(',"'+other+'":',start+len(prefix)) for other in target if other!=field]
         end=min([x for x in later if x!=-1] or [len(text)-1])
         spans[field]=(start,end)
-    citations=[m.span() for m in re.finditer(r'"evidence_ids":\[[^\]]*\]',text)]
+    citations=[m.span() for m in re.finditer(r'"(?:evidence_ids|primary_claim_ids|counter_claim_ids|limitation_claim_ids)":\[[^\]]*\]',text)]
     roles,mask=[],[]
     for start,end in encoded["offset_mapping"]:
         overlap=[k for k,(a,b) in spans.items() if start<b and end>a]
@@ -36,13 +36,21 @@ def response_encoding(tokenizer,target,supervision):
 
 
 def has_supervised_target(row):
-    return any(bool(row["supervision"].get(k)) and row["target"].get(k) is not None for k in ("claims","verdict","explanation"))
+    return any(bool(row["supervision"].get(k)) and row["target"].get(k) is not None for k in row["target"])
+
+
+def training_row_index(step, count, seed, mode="sequential"):
+    """Epoch-local deterministic permutation; resume does not consume RNG."""
+    if mode=="sequential":return step%count
+    if mode!="seeded_shuffle":raise ValueError("Unknown training sample order")
+    order=list(range(count));random.Random(seed+step//count).shuffle(order)
+    return order[step%count]
 
 
 def encode_training_row(processor,row,max_length=8192):
     prompt=processor.apply_chat_template(messages_for(row["input"]),tokenize=False,add_generation_prompt=True,enable_thinking=False)
     prompt_ids=processor.tokenizer.encode(prompt,add_special_tokens=False)
-    supervision={k:bool(row["supervision"].get(k,False)) and row["target"].get(k) is not None for k in ("claims","verdict","explanation")}
+    supervision={k:bool(row["supervision"].get(k,False)) and row["target"].get(k) is not None for k in row["target"]}
     text,response,roles,mask=response_encoding(processor.tokenizer,row["target"],supervision)
     ids=prompt_ids+response+[processor.tokenizer.eos_token_id]
     if len(ids)>max_length:raise ValueError(f"{row['case_id']}: {len(ids)} tokens exceeds {max_length}; reduce evidence bins explicitly, do not truncate targets")
@@ -107,7 +115,7 @@ def train_qwen(dataset,config_path,out,device="cuda",resume=None,max_steps=None,
             raise ValueError("Provisional verdict supervision needs explicit allow_weak_verdict_supervision; otherwise mask it")
     seed=config["seed"];random.seed(seed);np.random.seed(seed);torch.manual_seed(seed)
     if torch.cuda.is_available():torch.cuda.manual_seed_all(seed)
-    model,processor,load_meta=load_qwen(device,resume,trainable=bool(resume))
+    model,processor,load_meta=load_qwen(device,resume,trainable=bool(resume),model_key=config.get("model_key"))
     target_pattern=config["target_modules"]
     matched=[n for n,v in model.named_modules() if isinstance(v,torch.nn.Linear) and re.fullmatch(target_pattern,n)] if not resume else []
     if not resume:
@@ -137,6 +145,8 @@ def train_qwen(dataset,config_path,out,device="cuda",resume=None,max_steps=None,
         if meta["dataset_sha256"]!=data_hash:raise ValueError("Resume data hash mismatch")
         for key in ("rank","alpha","target_modules","seed","review_statuses","field_weights"):
             if meta["config"][key]!=config[key]:raise ValueError(f"Resume config mismatch: {key}")
+        if meta["config"].get("sample_order","sequential")!=config.get("sample_order","sequential"):
+            raise ValueError("Resume sample order mismatch")
         state=torch.load(Path(resume)/"training_state.pt",map_location="cpu",weights_only=True)
         optimizer.load_state_dict(state["optimizer"]);step=state["step"];history=state["history"]
         torch.set_rng_state(state["torch_rng"])
@@ -149,8 +159,13 @@ def train_qwen(dataset,config_path,out,device="cuda",resume=None,max_steps=None,
     for row in train:
         encoded=encode_training_row(processor,row,config["max_length"])
         if len(encoded_cache)<128:encoded_cache[row["case_id"]]=encoded
+    val_rows=list(validation)
+    random.Random(config.get("validation_seed",42)).shuffle(val_rows)
+    if config.get("validation_max_rows",0):val_rows=val_rows[:config["validation_max_rows"]]
+    val_encoded=[encode_training_row(processor,r,config["max_length"]) for r in val_rows] if config.get("validation_interval",0) else []
+    validation_history=[]
     for current in range(step,config["max_steps"]):
-        row=train[current%len(train)]
+        row=train[training_row_index(current,len(train),seed,config.get("sample_order","sequential"))]
         if row["case_id"] not in encoded_cache:
             encoded_cache[row["case_id"]]=encode_training_row(processor,row,config["max_length"])
         encoded=encoded_cache[row["case_id"]]
@@ -174,6 +189,23 @@ def train_qwen(dataset,config_path,out,device="cuda",resume=None,max_steps=None,
                     field_losses=stats,prompt_tokens=encoded["prompt_tokens"],output_tokens=encoded["output_tokens"],
                     connector_gradient_l1=connector_gradient)
         history.append(record);print(json.dumps(record),flush=True)
+        if val_encoded and (step%config["validation_interval"]==0 or step==config["max_steps"]):
+            model.eval()
+            if connector is not None:connector.eval()
+            losses=[]
+            with torch.no_grad():
+                for vr,ve in zip(val_rows,val_encoded):
+                    vf=None
+                    if connector is not None:
+                        from .soft_tokens import load_feature_cache
+                        vf=load_feature_cache(vr["soft_cache"],vr["input"])[0].to(device)
+                    vl,_=response_loss(model,ve,device,config["field_weights"],connector,vf)
+                    losses.append(float(vl))
+            validation_history.append(dict(step=step,mean_response_loss=sum(losses)/len(losses),rows=len(losses),
+                case_ids=[r["case_id"] for r in val_rows],scope="automatic_targets_not_human_quality"))
+            print(json.dumps(dict(validation=validation_history[-1])),flush=True)
+            model.train()
+            if connector is not None:connector.train()
     changed=[n for n,p in trainable.items() if not torch.equal(initial[n],p.detach())]
     if step>start_step and not changed:
         raise RuntimeError("LoRA parameters did not change")
@@ -181,7 +213,7 @@ def train_qwen(dataset,config_path,out,device="cuda",resume=None,max_steps=None,
     if connector is not None:
         torch.save(connector.state_dict(),out/"connector.pt");(out/"soft_config.json").write_text(json.dumps(soft_spec,indent=2))
     ntrain,total=model.get_nb_trainable_parameters()
-    meta=dict(base_model=json.loads(Path("configs/model_versions.json").read_text())["qwen"],dataset=str(dataset),dataset_sha256=data_hash,
+    meta=dict(base_model=load_meta["base_model"],dataset=str(dataset),dataset_sha256=data_hash,
         source_audit=audit,seed=seed,config=config,trainable_parameters=ntrain,total_parameters=total,
         connector_parameters=sum(p.numel() for p in connector.parameters()) if connector is not None else 0,
         matched_modules=matched or json.loads((Path(resume)/"training_meta.json").read_text())["matched_modules"],
@@ -189,10 +221,12 @@ def train_qwen(dataset,config_path,out,device="cuda",resume=None,max_steps=None,
         train_original_ids=sorted({v for r in train for v in r["original_ids"]}),
         validation_source_groups=sorted({r["source_group_id"] for r in validation}),train_rows=len(train),validation_rows=len(validation),
         review_statuses=sorted(allowed),evaluation_scope="automatic_data_optimization_smoke" if allowed!={"human_approved"} else "reviewed_training_not_test_evaluation",
-        supervised_rows={field:sum(bool(r["supervision"].get(field)) and r["target"].get(field) is not None for r in train) for field in ("claims","verdict","explanation")},
+        supervised_rows={field:sum(bool(r["supervision"].get(field)) and r["target"].get(field) is not None for r in train) for field in train[0]["target"]},
         step=step,steps_executed_this_run=step-start_step,used_case_ids=sorted({v["case_id"] for v in history}),
         resumed_from=resume,versions=dict(torch=torch.__version__,transformers=transformers.__version__,peft=peft.__version__),
-        history=history,seconds=round(time.perf_counter()-started,3),soft_config=soft_spec)
+        history=history,validation_history=validation_history,
+        checkpoint_selection="predeclared_final_step; validation_monitoring_only",
+        trainer_sha256=file_digest(__file__),seconds=round(time.perf_counter()-started,3),soft_config=soft_spec)
     (out/"training_meta.json").write_text(json.dumps(meta,ensure_ascii=False,indent=2))
     torch.save(dict(optimizer=optimizer.state_dict(),step=step,history=history,torch_rng=torch.get_rng_state(),
                     cuda_rng=torch.cuda.get_rng_state_all() if device!="cpu" else None,python_rng=random.getstate()),out/"training_state.pt")

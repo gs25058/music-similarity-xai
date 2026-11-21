@@ -9,6 +9,9 @@ from .evidence import compact_evidence
 
 def judge_configured(comparison,backend,qwen_python,device,config,context=None):
     context=context or {};cfg=json.loads(Path(config).read_text()) if isinstance(config,(str,Path)) else dict(config)
+    if cfg.get("evidence_format")=="whole_song" and cfg.get("response_format")=="song_reasoning":
+        from .song_judge import judge_whole_song
+        return judge_whole_song(comparison,backend,qwen_python,device,cfg,context)
     if cfg.get("evidence_format","compact")!="compact" or cfg.get("response_format","claims")!="claims":
         raise ValueError("Claims configuration requires compact/claims; omit --qwen-config to run the unchanged legacy CLI path")
     calibration=json.loads(Path(cfg["calibration"]).read_text()) if cfg.get("calibration") else None

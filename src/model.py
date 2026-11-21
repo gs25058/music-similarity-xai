@@ -5,12 +5,13 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .data import CHORD_QUALITIES, CHORD_VOCABULARY
 from .features import FACTORS, INPUT_DIM, PITCH_BINS, frame_features
 
 OUTPUTS = {
     "pitch_intervals": {"melody_pitch": PITCH_BINS, "melody_onset": 1},
     "rhythm": {"beat": 1, "onset": 1},
-    "harmony": {"chroma": 12, "chord_root": 13, "chord_quality": 5},
+    "harmony": {"chroma": 12, "chord_root": 13, "chord_quality": len(CHORD_QUALITIES)+1},
     "accompaniment_bass": {"bass_pitch": PITCH_BINS, "bass_onset": 1},
 }
 
@@ -34,12 +35,20 @@ class TemporalHead(nn.Module):
         return dict(embedding=embedding, predictions={name: layer(z) for name, layer in self.predictors.items()})
 
 
+LEGACY_CHORD_QUALITY_CLASSES = 5  # v1: maj/min/dim/aug + N
+LEGACY_ENV = "MUSIC_XAI_ALLOW_LEGACY_CHORDS"
+
+
 class FactorModel(nn.Module):
-    def __init__(self, input_dim=INPUT_DIM, hidden=64, embedding_dim=32):
+    def __init__(self, input_dim=INPUT_DIM, hidden=64, embedding_dim=32, chord_quality_classes=None):
         super().__init__()
         self.config = dict(input_dim=input_dim, hidden=hidden, embedding_dim=embedding_dim)
-        self.heads = nn.ModuleDict({factor: TemporalHead(input_dim, outputs, hidden, embedding_dim)
-                                    for factor, outputs in OUTPUTS.items()})
+        outputs = {factor: dict(tasks) for factor, tasks in OUTPUTS.items()}
+        if chord_quality_classes is not None:  # only for reading legacy checkpoints
+            outputs["harmony"]["chord_quality"] = chord_quality_classes
+            self.config["chord_quality_classes"] = chord_quality_classes
+        self.heads = nn.ModuleDict({factor: TemporalHead(input_dim, tasks, hidden, embedding_dim)
+                                    for factor, tasks in outputs.items()})
 
     def forward(self, frames, valid):
         return {factor: head(frames, valid) for factor, head in self.heads.items()}
@@ -86,9 +95,19 @@ class LearnedBackend:
     def __init__(self, checkpoint, device="cpu"):
         self.device = device
         ckpt = torch.load(checkpoint, map_location=device, weights_only=True)
-        self.meta = ckpt["metadata"]
+        self.meta = dict(ckpt["metadata"])
+        config = dict(ckpt["config"])
+        if self.meta.get("chord_vocabulary") != CHORD_VOCABULARY:
+            import os
+            if "chord_vocabulary" in self.meta or os.environ.get(LEGACY_ENV) != "1":
+                raise ValueError(f"Checkpoint chord vocabulary {self.meta.get('chord_vocabulary', 'v1 (maj/min/dim/aug)')} "
+                                 f"differs from {CHORD_VOCABULARY}; retrain the checkpoint, or set {LEGACY_ENV}=1 "
+                                 "only to reproduce experiments frozen before 2026-11-16 (docs/DATA_STRATEGY.md 7)")
+            # Reproduction only: v1 head, quality indices 0-3 = maj/min/dim/aug, 4 = N.
+            config["chord_quality_classes"] = LEGACY_CHORD_QUALITY_CLASSES
+            self.meta["chord_vocabulary"] = "v1_legacy:quality=maj,min,dim,aug+N(4)"
         self.supported = tuple(self.meta.get("trained_factors", FACTORS))
-        self.model = FactorModel(**ckpt["config"]).to(device)
+        self.model = FactorModel(**config).to(device)
         self.model.load_state_dict(ckpt["state_dict"], strict=True)
         self.model.eval()
         self.encoder = None

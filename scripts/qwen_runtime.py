@@ -12,11 +12,13 @@ def generation_stop_args(processor):
     return dict(eos_token_id=processor.tokenizer.eos_token_id,pad_token_id=processor.tokenizer.pad_token_id)
 
 
-def load_qwen(device="cpu",adapter=None,trainable=False):
+def load_qwen(device="cpu",adapter=None,trainable=False,model_key=None):
     import torch
     from transformers import AutoProcessor,AutoModelForImageTextToText
     started=time.perf_counter();torch.set_num_threads(2)
-    spec=json.loads(Path("configs/model_versions.json").read_text())["qwen"]
+    registry=json.loads(Path("configs/model_versions.json").read_text())
+    adapter_meta=json.loads((Path(adapter)/"training_meta.json").read_text()) if adapter else None
+    spec=registry[model_key] if model_key else adapter_meta["base_model"] if adapter_meta else registry["qwen"]
     path=Path(spec["local_dir"])
     actual=json.loads((path/"artifact_version.json").read_text())
     if any(actual[k]!=spec[k] for k in ("repo_id","revision")):raise ValueError("Qwen artifact revision mismatch")
@@ -26,7 +28,7 @@ def load_qwen(device="cpu",adapter=None,trainable=False):
     for p in model.parameters():p.requires_grad_(False)
     if adapter:
         from peft import PeftModel
-        meta=json.loads((Path(adapter)/"training_meta.json").read_text())
+        meta=adapter_meta
         if meta["base_model"]!=spec:raise ValueError("LoRA base-model revision mismatch")
         model=PeftModel.from_pretrained(model,adapter,is_trainable=trainable)
     model.train(trainable)

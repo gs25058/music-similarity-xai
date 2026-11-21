@@ -1,5 +1,7 @@
 # music-similarity-xai
 
+전곡의 범위·반복·반대 근거와 판단 논거를 다루는 새 경로는 [전곡 판단 안내](docs/SONG_REASONING.md)에 있다. Qwen3.5 0.8B/4B 실제 학습과 한국어·영어 세 조건의 결과, 검증 규칙 수정 후 재집계를 구분해 기록했다. 새 경로는 configs/qwen/song_reasoning.json으로 선택하며 Strata는 아직 설치하지 않은 추론 backend 후보다.
+
 두 곡의 **전체 음원**에서 대응하는 시간 구간과 음악 요소별 유사성을 찾고, 구조화된 근거를 입력받은 로컬 Qwen이 한국어 판단을 작성하는 Python 과목 프로젝트 MVP다. 판단 대상은 **추가 검토에 필요한 음악적 유사성**이다.
 
 소스는 사용자 요청에 따라 `src/`에 둔다. 아래 명령은 **저장소 루트**에서 실행한다. 원문 문헌은 `reference_files/`(로컬 보관, Git 제외), 외부 코드 고지는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), 모델·데이터 버전은 [MODEL_DATA_SOURCES.md](MODEL_DATA_SOURCES.md), 실제 검증 결과는 [docs/VALIDATION.md](docs/VALIDATION.md)에 있다.
@@ -122,6 +124,21 @@ PYTHON=.venv/bin/python DEVICE=cuda EPOCHS=30 \
 네 헤드는 시간축 Conv1d를 사용한다. 음악 정보 예측은 주선율/저음의 음고·온셋, 박/온셋, 크로마·가용 코드 근음/종류다. 음고 범위 MIDI 24–107 밖은 마스킹한다. MERT 프레임 특징은 20 Hz 정답 격자에 정렬한다. 손실은 **마스킹한 예측 손실 + 요소별 쌍 손실**이다. 예측 손실의 가중치가 0이면 학습하지 않은 정보 예측을 보고서에서 unavailable로 표시한다.
 
 원곡 ID 누출을 검사하고 validation 손실로 체크포인트를 선택한다. test 집합으로 학습·선택하지 않는다. 고정 인코더 특징은 체크포인트 폴더의 `feature_cache_*`에 저장하며 메모리 캐시는 최대 128개다. 큰 코퍼스도 전체 WAV를 메모리에 쌓지 않고 구간을 읽는다. 백본·모델 버전·데이터 manifest·초기 체크포인트를 캐시 키에 포함한다. 마지막 두 블록을 해제할 때는 특징 캐시를 사용하지 않는다.
+
+## 표절 시뮬레이션과 어려운 오답쌍
+
+악보 수준의 오라클(`src/score_oracle.py`)이 두 악보의 요소별 유사도를 직접 계산하고, 모든 학습 쌍에 `oracle`로 기록한다. 기존 선언 라벨(`targets`)은 바꾸지 않았다. 새 쌍의 목표값은 오라클 점수를 말뭉치의 무관한 쌍 분포와 비교해 정한다. 구현 내용, 실제 POP909 측정값, 한계는 [데이터 전략 7절](docs/DATA_STRATEGY.md)에 있다.
+
+```bash
+python -m src synth --out data/synthetic_v2 --disguise-levels .1 .3 .5 .7 .9 --heldout-family melody_timing
+python -m src prepare-real --pop909 /path/to/POP909 --out data/pop909_v2 --mined-negatives 1000 --disguise-levels .3 .8 --renderer fluidsynth
+```
+
+`--renderer fluidsynth`는 GM 사운드폰트로 렌더링하며 test 분할에는 학습에 없는 사운드폰트를 쓴다. 같은 음악은 다른 음색, 다른 음악은 같은 음색으로 렌더링해 음색이 라벨을 알려 주지 않게 한다. 기본값은 기존 사인파다.
+
+코드 라벨은 2026-11-17부터 3화음 계열 6종 + N(`data.CHORD_VOCABULARY`)이며 화성 헤드 출력이 7클래스다. 이전 체크포인트는 기본으로 읽히지 않고, 동결 실험 재현에만 `MUSIC_XAI_ALLOW_LEGACY_CHORDS=1`을 쓴다. `prepare-real`의 요소별 오답은 v2(가락 재배치, 실제 진행으로 재화성, 구성음 베이스)로 바뀌었고 오라클로 다시 라벨링한다.
+
+`hard_negative`는 2026-11-16부터 원곡별 화성 제약 가락을 생성한다. 이전 버전은 모든 곡에 같은 음열을 썼으며 `hard_negative_legacy`로 11/06 실험 재현에만 남겼다. 이전에 만든 `data/` 산출물은 이전 생성기로 만든 것이다.
 
 ## 실제 데이터 준비
 
@@ -250,3 +267,5 @@ python -m src compare song_a.wav song_b.wav --backend ours --checkpoint checkpoi
 ```
 
 LoRA 추론은 위 config를 복사해 `"adapter":"checkpoints/qwen/smoke"`를 추가한다. 검수 파일 적용·재개 학습·validation 보정·의미 평가 재집계·디코더 비교·오디오 재분석·선택적 soft token 명령은 [Qwen 확장 안내](docs/QWEN_ALIGNMENT.md)에 있다. 자동 주장 검사 통과와 사람의 음악적 판단·설명 충실도는 구분한다.
+
+원곡 48개·source group 24개로 확장한 다중 seed 실험은 [2026-11-06 Qwen 실험](docs/QWEN_EXPERIMENT_20261106.md)에 설정과 재현 명령을 기록한다. `scripts/run_qwen_experiment.py`로 고정 모델, LoRA 3개 seed, 판단 손실 마스킹, 선택적 soft token을 같은 고정 근거에서 비교한다. 자동 자료의 결과이며 사람 정답을 확보한 본 학습·평가와 구분한다.

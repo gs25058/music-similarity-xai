@@ -1,0 +1,17 @@
+{
+  "evidence_format": "whole_song",
+  "response_format": "song_reasoning",
+  "language_mode": "ko_ko",
+  "evidence_limit": 4,
+  "time_bins": 6,
+  "decoding": {
+    "json_constraints": true,
+    "prose_filter": "korean",
+    "forbid_numeric_prose": false,
+    "repetition_penalty": 1.05,
+    "no_repeat_ngram": 0,
+    "max_new_tokens": 2304,
+    "max_claims": 10,
+    "max_retries": 0
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "model_key": "qwen",
+  "response_protocol": "song_reasoning_v1",
+  "rank": 16,
+  "alpha": 32,
+  "dropout": 0.05,
+  "target_modules": ".*language_model.layers.\\d+\\.(self_attn\\.(q_proj|v_proj)|linear_attn\\.(in_proj_qkv|out_proj))",
+  "learning_rate": 0.0001,
+  "weight_decay": 0.01,
+  "max_steps": 500,
+  "max_length": 32768,
+  "max_grad_norm": 1.0,
+  "gradient_checkpointing": true,
+  "seed": 42,
+  "review_statuses": ["human_approved"],
+  "allow_weak_verdict_supervision": false,
+  "sample_order": "seeded_shuffle",
+  "validation_interval": 50,
+  "validation_max_rows": 12,
+  "validation_seed": 20261109,
+  "field_weights": {"verdict": 2.0, "citation": 1.5, "claims": 1.0, "reasoning": 2.0, "explanation": 1.0, "structure": 1.0}
+}
