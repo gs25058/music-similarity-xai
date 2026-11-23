@@ -1,4 +1,5 @@
 {
+  "model_key": "qwen4b",
   "rank": 16,
   "alpha": 32,
   "dropout": 0.05,
@@ -10,6 +11,14 @@
   "max_grad_norm": 1.0,
   "gradient_checkpointing": true,
   "seed": 42,
-  "review_statuses": ["human_approved"],
-  "field_weights": {"verdict": 2.0, "citation": 1.5, "claims": 1.0, "explanation": 1.0, "structure": 1.0}
+  "review_statuses": [
+    "human_approved"
+  ],
+  "field_weights": {
+    "verdict": 2.0,
+    "citation": 1.5,
+    "claims": 1.0,
+    "explanation": 1.0,
+    "structure": 1.0
+  }
 }

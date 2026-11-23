@@ -131,7 +131,8 @@ PYTHON=.venv/bin/python DEVICE=cuda EPOCHS=30 \
 
 ```bash
 python -m src synth --out data/synthetic_v2 --disguise-levels .1 .3 .5 .7 .9 --heldout-family melody_timing
-python -m src prepare-real --pop909 /path/to/POP909 --out data/pop909_v2 --mined-negatives 1000 --disguise-levels .3 .8 --renderer fluidsynth
+python -m src prepare-real --pop909 /path/to/POP909 --out data/pop909_v2 --mined-negatives 1000 --disguise-levels .3 .8 \
+  --renderer fluidsynth --audio-format flac --workers 12
 ```
 
 `--renderer fluidsynth`는 GM 사운드폰트로 렌더링하며 test 분할에는 학습에 없는 사운드폰트를 쓴다. 같은 음악은 다른 음색, 다른 음악은 같은 음색으로 렌더링해 음색이 라벨을 알려 주지 않게 한다. 기본값은 기존 사인파다.

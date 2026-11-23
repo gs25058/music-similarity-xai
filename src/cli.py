@@ -64,6 +64,10 @@ def main():
     evaluation.add_argument("--split", choices=["validation", "test"], default="test")
     evaluation.add_argument("--threshold", type=float, default=.8)
     evaluation.add_argument("--max-pairs", type=int, default=0)
+    evaluation.add_argument("--pairs-per-kind", type=int, default=0,
+                            help="Seeded random sample of at most N pairs of each kind (0 = all)")
+    evaluation.add_argument("--max-insertion-cases", type=int, default=0)
+    evaluation.add_argument("--sample-seed", type=int, default=0)
     evaluation.add_argument("--judge", choices=["rule", "qwen"], default="rule")
     evaluation.add_argument("--qwen-python")
     evaluation.add_argument("--judge-cases", type=int, default=2)
@@ -81,6 +85,8 @@ def main():
     prepare.add_argument("--disguise-levels", type=float, nargs="*", default=[],
                          help="Simulated-plagiarism ladder per crop; targets use corpus-relative cut-offs")
     prepare.add_argument("--renderer", choices=["oscillator", "fluidsynth"], default="oscillator")
+    prepare.add_argument("--audio-format", choices=["wav", "flac"], default="wav")
+    prepare.add_argument("--workers", type=int, default=1, help="Forked processes rendering songs in parallel")
     prepare.add_argument("--seed", type=int, default=42)
     args = vars(p.parse_args())
     command = args.pop("command")

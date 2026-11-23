@@ -23,8 +23,20 @@ def load_qwen(device="cpu",adapter=None,trainable=False,model_key=None):
     actual=json.loads((path/"artifact_version.json").read_text())
     if any(actual[k]!=spec[k] for k in ("repo_id","revision")):raise ValueError("Qwen artifact revision mismatch")
     processor=AutoProcessor.from_pretrained(path,local_files_only=True)
-    model=AutoModelForImageTextToText.from_pretrained(path,local_files_only=True,
-        dtype=torch.float32 if device=="cpu" else torch.bfloat16).to(device)
+    dtype=torch.float32 if device=="cpu" else torch.bfloat16
+    placement=None
+    if spec.get("device_map") and device!="cpu":
+        # Too large for one card (e.g. 27B BF16 ~56 GB): one process spans the visible GPUs.
+        if trainable:raise NotImplementedError(f"{spec['repo_id']}: multi-GPU LoRA training is not supported")
+        visible=torch.cuda.device_count()
+        if visible<spec.get("min_gpus",2):
+            raise ValueError(f"{spec['repo_id']} needs {spec.get('min_gpus',2)} visible GPUs, CUDA_VISIBLE_DEVICES gives {visible}")
+        model=AutoModelForImageTextToText.from_pretrained(path,local_files_only=True,dtype=dtype,device_map=spec["device_map"],
+            max_memory={i:spec.get("max_memory_per_gpu","44GiB") for i in range(visible)})
+        from collections import Counter
+        placement=dict(Counter(str(v) for v in model.hf_device_map.values()))
+    else:
+        model=AutoModelForImageTextToText.from_pretrained(path,local_files_only=True,dtype=dtype).to(device)
     for p in model.parameters():p.requires_grad_(False)
     if adapter:
         from peft import PeftModel
@@ -35,4 +47,6 @@ def load_qwen(device="cpu",adapter=None,trainable=False,model_key=None):
     return model,processor,dict(base_model=spec,adapter=str(adapter) if adapter else None,
                               model_load_seconds=round(time.perf_counter()-started,4),
                               gpu_name=torch.cuda.get_device_name(device) if device!="cpu" else None,
-                              cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"))
+                              cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"),
+                              device_placement=placement,
+                              gpu_names=[torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())] if placement else None)

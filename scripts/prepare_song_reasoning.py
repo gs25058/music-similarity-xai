@@ -18,7 +18,8 @@ def prepare(manifest,out,checkpoint,device="cpu",songformer_python=None):
     from src.backends import make_backend
     from src.compare import analyze_song,compare_songs,public_song
     from src.structure import SongFormerStructure
-    manifest_path=Path(manifest);manifest=json.loads(manifest_path.read_text())
+    from src.train import assert_trainable
+    manifest_path=Path(manifest);manifest=assert_trainable(json.loads(manifest_path.read_text()))
     out=Path(out)
     if out.exists() and any(out.iterdir()):raise ValueError("Use a fresh output directory")
     out.mkdir(parents=True)

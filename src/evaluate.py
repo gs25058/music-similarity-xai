@@ -20,6 +20,7 @@ def binary_metrics(targets, scores, threshold=.8):
     predicted = s >= threshold
     return dict(status="evaluated", n=len(y), positives=positives, negatives=negatives, roc_auc=auc,
                 accuracy=float(np.mean(predicted == y)), threshold=threshold,
+                true_positive_rate=float(np.mean(predicted[y == 1])) if positives else None,
                 false_positive_rate=float(np.mean(predicted[y == 0])) if negatives else None,
                 positive_mean_cosine=float(s[y == 1].mean()) if positives else None,
                 negative_mean_cosine=float(s[y == 0].mean()) if negatives else None)
@@ -32,15 +33,25 @@ def interval_iou(a, b):
 
 
 def evaluate(manifest_path, backend, out, split="test", threshold=.8, max_pairs=0,
-             judge="rule", qwen_python=None, device="cpu", judge_cases=2):
+             judge="rule", qwen_python=None, device="cpu", judge_cases=2, pairs_per_kind=0,
+             max_insertion_cases=0, sample_seed=0):
     manifest = json.loads(Path(manifest_path).read_text())
     audit_manifest(manifest)
     pairs = [p for p in manifest["pairs"] if p["split"] == split]
+    if pairs_per_kind:
+        # Seeded per-kind sample: the manifest is ordered by song, so a prefix would cover few songs.
+        rng = np.random.default_rng(sample_seed)
+        kept = []
+        for kind in sorted({p["kind"] for p in pairs}):
+            idx = [i for i, p in enumerate(pairs) if p["kind"] == kind]
+            kept += sorted(rng.choice(idx, size=min(pairs_per_kind, len(idx)), replace=False).tolist())
+        pairs = [pairs[i] for i in sorted(kept)]
     if max_pairs:
         pairs = pairs[:max_pairs]
     if not pairs:
         raise ValueError(f"No pairs in {split}")
     cache, measurements = {}, {f: ([], []) for f in backend.supported}
+    by_kind = {}  # (kind, factor) -> list of (target, score)
     hard = []
 
     def analysis(path):
@@ -57,13 +68,17 @@ def evaluate(manifest_path, backend, out, split="test", threshold=.8, max_pairs=
             if target is not None and score is not None:
                 measurements[factor][0].append(target)
                 measurements[factor][1].append(score)
+                by_kind.setdefault((p["kind"], factor), []).append((target, score))
         if p["kind"] == "hard_negative":
             pitch_key = "melody" if backend.name == "merit" else "pitch_intervals"
             score = comparison["matrix_maxima"].get(pitch_key)
             hard.append(dict(pitch_cosine=score, pitch_false_positive=score >= threshold if score is not None else None,
                              overall_rule_judgment=judge_pair(comparison)["selected"]["judgment"]))
     insertions, judgments = [], []
-    for case in [p for p in manifest.get("insertion_cases", []) if p["split"] == split]:
+    split_cases = [p for p in manifest.get("insertion_cases", []) if p["split"] == split]
+    if max_insertion_cases:
+        split_cases = split_cases[:max_insertion_cases]
+    for case in split_cases:
         comparison = compare_songs(analysis(case["a"]), analysis(case["b"]), backend, threshold=threshold)
         candidates = comparison["evidence"]
         matches = [(min(interval_iou(e["a"], case["truth"]["a"]), interval_iou(e["b"], case["truth"]["b"])), e) for e in candidates]
@@ -88,7 +103,17 @@ def evaluate(manifest_path, backend, out, split="test", threshold=.8, max_pairs=
     first_pass = [v["execution"].get("metadata", {}).get("first_pass_valid", False) for v in responses]
     valid_hard_negatives = [v["pitch_false_positive"] for v in hard if v["pitch_false_positive"] is not None]
     result = dict(backend=backend.metadata(), split=split, pair_count=len(pairs),
+                  sampling=dict(pairs_per_kind=pairs_per_kind, max_pairs=max_pairs, sample_seed=sample_seed,
+                                max_insertion_cases=max_insertion_cases),
+                  manifest_usage=manifest.get("usage", "unspecified"),
                   factor_metrics={factor: binary_metrics(*values, threshold) for factor, values in measurements.items()},
+                  # Per kind and target: detection rate (target 1) or false-positive rate (target 0) at the threshold.
+                  kind_metrics={kind: {factor: {f"target_{t}": dict(n=sum(1 for tt, _ in v if tt == t),
+                                                                     rate_at_threshold=float(np.mean([sc >= threshold for tt, sc in v if tt == t])),
+                                                                     mean_score=float(np.mean([sc for tt, sc in v if tt == t])))
+                                                for t in sorted({tt for tt, _ in v})}
+                                       for (k, factor), v in by_kind.items() if k == kind}
+                                for kind in sorted({k for k, _ in by_kind})},
                   merit_comparison=dict(strict_common_factor="rhythm", approximate_common_factor="melody vs pitch_intervals (not identical)",
                                         excluded=["timbre vs accompaniment_bass", "harmony", "phrase_structure"]),
                   insertion_localization=insertions, hard_negatives=hard,

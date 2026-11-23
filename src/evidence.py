@@ -248,10 +248,10 @@ def calibrate_scores(manifest_path, backend, out, split="validation", min_per_cl
     """Validation-only balanced-accuracy thresholds, NOT probabilities."""
     from .audio import load_audio,Window
     from .data import save_json
-    from .train import audit_manifest,alignment_specs
+    from .train import assert_trainable,audit_manifest,alignment_specs
     if split != "validation":
         raise ValueError("Score calibration is allowed only on validation")
-    manifest = json.loads(Path(manifest_path).read_text())
+    manifest = assert_trainable(json.loads(Path(manifest_path).read_text()))  # thresholds are fitted, not evaluated
     audit_manifest(manifest)
     cache, rows = {}, {f: [] for f in backend.supported}
     for pair in manifest["pairs"]:

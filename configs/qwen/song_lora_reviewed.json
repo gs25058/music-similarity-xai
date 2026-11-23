@@ -1,5 +1,5 @@
 {
-  "model_key": "qwen",
+  "model_key": "qwen4b",
   "response_protocol": "song_reasoning_v1",
   "rank": 16,
   "alpha": 32,
@@ -12,11 +12,20 @@
   "max_grad_norm": 1.0,
   "gradient_checkpointing": true,
   "seed": 42,
-  "review_statuses": ["human_approved"],
+  "review_statuses": [
+    "human_approved"
+  ],
   "allow_weak_verdict_supervision": false,
   "sample_order": "seeded_shuffle",
   "validation_interval": 50,
   "validation_max_rows": 12,
   "validation_seed": 20261109,
-  "field_weights": {"verdict": 2.0, "citation": 1.5, "claims": 1.0, "reasoning": 2.0, "explanation": 1.0, "structure": 1.0}
+  "field_weights": {
+    "verdict": 2.0,
+    "citation": 1.5,
+    "claims": 1.0,
+    "reasoning": 2.0,
+    "explanation": 1.0,
+    "structure": 1.0
+  }
 }

@@ -14,6 +14,13 @@ from .features import FACTORS, FPS, INPUT_DIM, frame_features
 from .model import OUTPUTS, FactorModel, masked_prediction_loss, pair_loss
 
 
+def assert_trainable(manifest):
+    """Evaluation-only corpora (e.g. the FMA set) must never become training data."""
+    if manifest.get("usage") == "evaluation_only":
+        raise ValueError("This manifest is evaluation_only (usage field); it cannot be used to build training data")
+    return manifest
+
+
 def audit_manifest(manifest):
     membership = dict(manifest.get("split_originals", {}))
     for item in manifest["pairs"]+manifest.get("insertion_cases", []):
@@ -63,7 +70,7 @@ def train(manifest_path, out, backbone="mert95", epochs=2, batch_size=4, lr=.001
     torch.set_num_threads(2)
     torch.use_deterministic_algorithms(True, warn_only=True)
     raw_manifest = Path(manifest_path).read_bytes()
-    manifest = json.loads(raw_manifest)
+    manifest = assert_trainable(json.loads(raw_manifest))
     memberships = audit_manifest(manifest)
     train_pairs = [p for p in manifest["pairs"] if p["split"] == "train"]
     val_pairs = [p for p in manifest["pairs"] if p["split"] == "validation"]
