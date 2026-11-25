@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import random
 from collections import OrderedDict
@@ -59,6 +60,28 @@ def read_training_window(item, start, seconds=10.):
                   np.pad(data, (0, round(seconds*24000)-len(data))), len(data))
 
 
+_INFO = {}
+
+
+def window_key(item, start, seconds=10.):
+    """(audio, start, end) of the window read_training_window would return, from the header only."""
+    path = item["audio"]
+    if path not in _INFO:
+        info = sf.info(path)
+        if info.samplerate != 24000 or info.channels != 1:
+            raise ValueError("Training manifests require prepared 24 kHz mono audio")
+        _INFO[path] = info.frames
+    begin = round(start*24000)
+    got = max(0, min(_INFO[path]-begin, round(seconds*24000)))
+    return path, begin/24000, (begin+got)/24000
+
+
+def atomic_save(obj, path):
+    tmp = path.with_name(path.name+f".tmp{os.getpid()}")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
 def train(manifest_path, out, backbone="mert95", epochs=2, batch_size=4, lr=.001,
           prediction_weight=1., unfreeze_last=0, init_checkpoint=None, device="cpu", seed=42,
           max_pairs=0, max_windows_per_pair=0, smoke=False):
@@ -113,47 +136,66 @@ def train(manifest_path, out, backbone="mert95", epochs=2, batch_size=4, lr=.001
         signature += digest.digest()
     cache_signature = hashlib.sha256(signature).hexdigest()[:16]
     disk_cache = out.parent/("feature_cache_"+cache_signature)
-    if not unfreeze_last:
-        disk_cache.mkdir(exist_ok=True)
+    disk_cache.mkdir(exist_ok=True)  # features only when frozen; labels always
     accompaniment_sources = set()
 
-    def prepare_item(item, chunk):
-        key = (item["audio"], chunk.start, chunk.end)
+    def prepare_item(item, start):
+        key = window_key(item, start)
         if key in cache:
             frames, valid, labels = cache[key]
             cache.move_to_end(key)
             return frames.to(device), valid.to(device), {k: v.to(device) for k, v in labels.items()}
-        frames, valid_np, _ = frame_features(chunk.samples, chunk.valid_samples)
-        if item["annotation"] not in annotations:
-            annotations[item["annotation"]] = json.loads(Path(item["annotation"]).read_text())
-        annotation = annotations[item["annotation"]]
-        accompaniment_sources.add(annotation.get("accompaniment_source", "unavailable"))
-        labels_np = frame_labels(annotation, chunk.start, len(frames), valid_np)
-        valid = torch.tensor(valid_np, device=device)
-        labels = {k: torch.tensor(v, device=device) for k, v in labels_np.items()}
-        for task in (k for k in labels if k.endswith("_mask")):
-            task_counts[task.removesuffix("_mask")] = task_counts.get(task.removesuffix("_mask"), 0)+int(labels[task].sum())
-            if model.training:
-                key_task = task.removesuffix("_mask")
-                trained_task_counts[key_task] = trained_task_counts.get(key_task, 0)+int(labels[task].sum())
         stat = Path(item["audio"]).stat()
         feature_key = hashlib.sha256(repr((key, stat.st_size, stat.st_mtime_ns)).encode()).hexdigest()
         feature_path = disk_cache/(feature_key+".pt")
+        label_path = disk_cache/(feature_key+".labels.pt")
+        chunk = frames = None
+        if label_path.exists():
+            # Labels and validity depend only on audio and annotation: no audio decode on cache hits.
+            stored = torch.load(label_path, map_location="cpu", weights_only=True)
+            valid, labels, n_frames = stored["valid"], stored["labels"], int(stored["frames"])
+            accompaniment_sources.add(stored["accompaniment_source"])
+        else:
+            chunk = read_training_window(item, start)
+            frames, valid_np, _ = frame_features(chunk.samples, chunk.valid_samples)
+            if item["annotation"] not in annotations:
+                annotations[item["annotation"]] = json.loads(Path(item["annotation"]).read_text())
+            annotation = annotations[item["annotation"]]
+            source = annotation.get("accompaniment_source", "unavailable")
+            accompaniment_sources.add(source)
+            valid = torch.tensor(valid_np)
+            labels = {k: torch.tensor(v) for k, v in frame_labels(annotation, chunk.start, len(frames), valid_np).items()}
+            n_frames = len(frames)
+            atomic_save(dict(valid=valid, labels=labels, frames=n_frames, accompaniment_source=source), label_path)
+        count_tasks(labels)
+        valid, labels = valid.to(device), {k: v.to(device) for k, v in labels.items()}
         if not unfreeze_last and feature_path.exists():
             x = torch.load(feature_path, map_location=device, weights_only=True)
-        elif encoder:
-            # Keep frozen encoders deterministic even while heads are training.
-            encoder.eval() if not unfreeze_last else encoder.train(model.training)
-            x = encoder(chunk.samples, chunk.valid_samples, len(frames))[0]
         else:
-            x = torch.tensor(frames, device=device)
+            if chunk is None:
+                chunk = read_training_window(item, start)
+            if encoder:
+                # Keep frozen encoders deterministic even while heads are training.
+                encoder.eval() if not unfreeze_last else encoder.train(model.training)
+                x = encoder(chunk.samples, chunk.valid_samples, n_frames)[0]
+            else:
+                if frames is None:
+                    frames = frame_features(chunk.samples, chunk.valid_samples)[0]
+                x = torch.tensor(frames, device=device)
         if not unfreeze_last:
             if not feature_path.exists():
-                torch.save(x.detach().cpu(), feature_path)
+                atomic_save(x.detach().cpu(), feature_path)
             cache[key] = (x.detach().cpu(), valid.cpu(), {k: v.cpu() for k, v in labels.items()})
             if len(cache) > 128:
                 cache.popitem(last=False)
         return x, valid, labels
+
+    def count_tasks(labels):
+        for task in (k for k in labels if k.endswith("_mask")):
+            name, count = task.removesuffix("_mask"), int(labels[task].sum())
+            task_counts[name] = task_counts.get(name, 0)+count
+            if model.training:
+                trained_task_counts[name] = trained_task_counts.get(name, 0)+count
 
     # Window indices are fixed before epochs; validation never updates parameters.
     examples = {}
@@ -179,7 +221,7 @@ def train(manifest_path, out, backbone="mert95", epochs=2, batch_size=4, lr=.001
                         items_side = []
                         for pair, spec in batch:
                             item = pair["a" if side == 0 else "b"]
-                            items_side.append(prepare_item(item, read_training_window(item, spec[side])))
+                            items_side.append(prepare_item(item, spec[side]))
                         x = torch.stack([i[0] for i in items_side])
                         valid = torch.stack([i[1] for i in items_side])
                         labels = {k: torch.stack([i[2][k] for i in items_side]) for k in items_side[0][2]}
