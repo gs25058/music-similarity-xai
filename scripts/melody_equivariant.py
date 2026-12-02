@@ -100,6 +100,45 @@ def dump(args):
     (out/"examples.json").write_text(json.dumps(dict(source_checkpoint=args.checkpoint, examples=examples))+"\n")
 
 
+def spans(n, frames, fraction, max_len, gen, device):
+    """Boolean (n, frames) mask of random contiguous spans covering about ``fraction`` of the frames."""
+    mask = torch.zeros(n, frames, dtype=torch.bool, device=device)
+    if fraction <= 0:
+        return mask
+    count = max(1, int(fraction*frames/(max_len/2)))
+    starts = torch.randint(0, frames, (n, count), generator=gen, device=device)
+    lengths = torch.randint(1, max_len+1, (n, count), generator=gen, device=device)
+    t = torch.arange(frames, device=device)[None, None]
+    return ((t >= starts[..., None]) & (t < (starts+lengths)[..., None])).any(1)
+
+
+def transcription_noise(x, valid, pool, gen, args):
+    """Corrupt (n, T, 12) pitch-class posteriors the way automatic transcription does.
+
+    one-hot sharpening (basic-pitch-like input), missed voicing, false voicing, wrong notes
+    (+-1 semitone, a fourth or a fifth) and leakage of another window's posterior (accompaniment).
+    """
+    n, frames, _ = x.shape
+    dev = x.device
+    voiced = x.sum(-1, keepdim=True)
+    hard = torch.rand(n, 1, 1, generator=gen, device=dev) < args.noise_onehot
+    onehot = torch.nn.functional.one_hot(x.argmax(-1), 12).float()*(voiced > .5)
+    x = torch.where(hard, onehot, x)
+    drop = spans(n, frames, args.noise_drop, 10, gen, dev)
+    x = x.masked_fill(drop[..., None], 0)
+    shift_choices = torch.tensor([1, 11, 5, 7], device=dev)
+    wrong = spans(n, frames, args.noise_wrong, 6, gen, dev)
+    shift = shift_choices[torch.randint(0, 4, (n, frames), generator=gen, device=dev)]
+    idx = (torch.arange(12, device=dev)[None, None]-shift[..., None]) % 12
+    x = torch.where(wrong[..., None], torch.gather(x, -1, idx), x)
+    false = spans(n, frames, args.noise_false, 6, gen, dev) & (x.sum(-1) < .5)
+    fake = torch.nn.functional.one_hot(torch.randint(0, 12, (n, frames), generator=gen, device=dev), 12).float()
+    x = torch.where(false[..., None], fake, x)
+    leak = (torch.rand(n, 1, 1, generator=gen, device=dev) < args.noise_leak_p)*torch.rand(n, 1, 1, generator=gen, device=dev)*args.noise_leak_max
+    other = pool[torch.randint(0, len(pool), (n,), generator=gen, device=dev)].float()
+    return ((1-leak)*x+leak*other)*valid[..., None]
+
+
 def train(args):
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
@@ -118,9 +157,14 @@ def train(args):
     enc = EquivariantMelodyEncoder(args.channels, args.out_channels).cuda()
     opt = torch.optim.AdamW(enc.parameters(), lr=args.lr, weight_decay=1e-4)
 
-    def encode(ids):
+    gen = torch.Generator(device="cuda").manual_seed(args.seed)
+
+    def encode(ids, noisy=False):
         ids = torch.as_tensor(ids, device="cuda")
-        return enc(pc[ids].float(), valid[ids])
+        x = pc[ids].float()
+        if noisy and args.noise:
+            x = transcription_noise(x, valid[ids], pc, gen, args)
+        return enc(x, valid[ids])
 
     def validate():
         enc.eval()
@@ -162,7 +206,7 @@ def train(args):
                 cand.append(rng.choice(g["pos"]))
             for g in batch:
                 cand.extend(rng.sample(g["neg"], min(args.hard_negatives, len(g["neg"]))))
-            za, zc = encode([g["a"] for g in batch]), encode(cand)
+            za, zc = encode([g["a"] for g in batch], True), encode(cand, True)
             sims, _ = shift_similarity(za, zc)
             loss = F.cross_entropy(sims/args.temperature, torch.as_tensor(labels, device="cuda"))
             opt.zero_grad()
@@ -177,7 +221,8 @@ def train(args):
             torch.save(dict(config=enc.config, state_dict=enc.state_dict(), metadata=plain(dict(
                 source_checkpoint=meta["source_checkpoint"], epoch=epoch+1, validation=row, baseline=base,
                 temperature=args.temperature, hard_negatives=args.hard_negatives, batch_size=args.batch_size,
-                lr=args.lr, seed=args.seed, input="folded melody-pitch posterior of the frozen source model"))),
+                lr=args.lr, seed=args.seed, noise=dict(enabled=args.noise, onehot=args.noise_onehot, drop=args.noise_drop,
+                wrong=args.noise_wrong, false=args.noise_false, leak_p=args.noise_leak_p, leak_max=args.noise_leak_max), input="folded melody-pitch posterior of the frozen source model"))),
                 args.checkpoint_out)
     Path(args.checkpoint_out).with_suffix(".history.json").write_text(json.dumps(dict(
         status="validation_selection_not_test", baseline_profile_shiftmax=base, best=best, history=history), indent=1)+"\n")
@@ -200,6 +245,13 @@ def main():
     p.add_argument("--channels", type=int, default=32)
     p.add_argument("--out-channels", type=int, default=32)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--noise", action="store_true", help="Corrupt training inputs like automatic transcription does")
+    p.add_argument("--noise-onehot", type=float, default=.3, help="Probability an input is sharpened to one-hot")
+    p.add_argument("--noise-drop", type=float, default=.15, help="Fraction of frames whose melody is dropped")
+    p.add_argument("--noise-wrong", type=float, default=.15, help="Fraction of frames moved by +-1, 5 or 7 semitones")
+    p.add_argument("--noise-false", type=float, default=.1, help="Fraction of unvoiced frames given a random note")
+    p.add_argument("--noise-leak-p", type=float, default=.5, help="Probability of mixing in another window's posterior")
+    p.add_argument("--noise-leak-max", type=float, default=.5, help="Maximum weight of that leakage")
     args = p.parse_args()
     torch.set_num_threads(4)
     (dump if args.command == "dump" else train)(args)
