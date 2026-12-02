@@ -8,7 +8,7 @@
 
 지금까지 확인한 사실·시행착오, 현재 구현과 환경, 남은 연구 과제와 다음 작업은 [프로젝트 현황과 교훈](docs/PROJECT_STATUS.md)에 정리했다.
 
-POP909 v2로 학습한 분석기(heads, ablation)의 평가와 MERT 층별 탐색 결과는 [분석기 본학습 결과](docs/ANALYZER_TRAINING_20261124.md)에 있다.
+POP909 v2로 학습한 분석기(heads, ablation)의 평가와 MERT 층별 탐색 결과는 [분석기 본학습 결과](docs/ANALYZER_TRAINING_20261124.md)에 있다. 조옮김 불변 가락 비교(12 이동 최댓값, 등변 인코더)와 증류 실험은 [가락 비교 개선 실험](docs/MELODY_EMBEDDING_20261202.md)에 있다.
 
 Qwen 확장은 [근거·주장·LoRA·충실도 평가 안내](docs/QWEN_ALIGNMENT.md)에 있다. `--qwen-config`를 지정하면 시간순 근거와 주장 검증을 사용하며, config의 `adapter`로 LoRA를 선택한다. 기본 CLI는 기존 경로를 유지한다. 자동 파일럿에서의 동작 확인과 사람의 음악적 판단·설명 정확도 평가는 구분한다.
 
