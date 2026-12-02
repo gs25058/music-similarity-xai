@@ -40,7 +40,9 @@ LEGACY_ENV = "MUSIC_XAI_ALLOW_LEGACY_CHORDS"
 
 
 class FactorModel(nn.Module):
-    def __init__(self, input_dim=INPUT_DIM, hidden=64, embedding_dim=32, chord_quality_classes=None):
+    """Per-factor heads. ``layer_mix`` ({factor: [MERT hidden-state indices]}) gives a factor a
+    learned softmax mix of layer-normalised encoder layers instead of the default (last-layer) frames."""
+    def __init__(self, input_dim=INPUT_DIM, hidden=64, embedding_dim=32, chord_quality_classes=None, layer_mix=None):
         super().__init__()
         self.config = dict(input_dim=input_dim, hidden=hidden, embedding_dim=embedding_dim)
         outputs = {factor: dict(tasks) for factor, tasks in OUTPUTS.items()}
@@ -49,9 +51,29 @@ class FactorModel(nn.Module):
             self.config["chord_quality_classes"] = chord_quality_classes
         self.heads = nn.ModuleDict({factor: TemporalHead(input_dim, tasks, hidden, embedding_dim)
                                     for factor, tasks in outputs.items()})
+        self.layer_mix = {f: sorted(int(l) for l in ls) for f, ls in (layer_mix or {}).items()}
+        if any(f not in OUTPUTS for f in self.layer_mix):
+            raise ValueError(f"Unknown factor in layer_mix: {self.layer_mix}")
+        self.mix_layers = sorted({l for ls in self.layer_mix.values() for l in ls})
+        if self.layer_mix:
+            self.config["layer_mix"] = self.layer_mix
+            self.mix_weights = nn.ParameterDict({f: nn.Parameter(torch.zeros(len(ls))) for f, ls in self.layer_mix.items()})
 
-    def forward(self, frames, valid):
-        return {factor: head(frames, valid) for factor, head in self.heads.items()}
+    def mixed(self, factor, layers):
+        """layers: (B, len(mix_layers), T, D) in ``mix_layers`` order."""
+        idx = [self.mix_layers.index(l) for l in self.layer_mix[factor]]
+        x = F.layer_norm(layers[:, idx], layers.shape[-1:])
+        w = torch.softmax(self.mix_weights[factor], 0)
+        return (w[None, :, None, None]*x).sum(1)
+
+    def forward(self, frames, valid, layers=None):
+        if self.layer_mix and layers is None:
+            raise ValueError(f"Model mixes encoder layers {self.mix_layers}; pass them as `layers`")
+        return {factor: head(self.mixed(factor, layers) if factor in self.layer_mix else frames, valid)
+                for factor, head in self.heads.items()}
+
+    def layer_weights(self):
+        return {f: dict(zip(ls, torch.softmax(self.mix_weights[f], 0).tolist())) for f, ls in self.layer_mix.items()}
 
 
 def masked_prediction_loss(outputs, labels, valid):
@@ -92,8 +114,22 @@ class LearnedBackend:
     name = "ours"
     supported = FACTORS
 
-    def __init__(self, checkpoint, device="cpu"):
+    def __init__(self, checkpoint, device="cpu", melody_comparison="embedding", melody_encoder=None):
+        if melody_comparison not in ("embedding", "pitch_class_shift", "equivariant"):
+            raise ValueError(melody_comparison)
+        if (melody_comparison == "equivariant") != bool(melody_encoder):
+            raise ValueError("The equivariant comparison needs --melody-encoder (and only it uses one)")
+        self.melody_encoder = None
+        if melody_encoder:
+            from .melody_encoder import EquivariantMelodyEncoder
+            enc = torch.load(melody_encoder, map_location=device, weights_only=True)
+            self.melody_encoder = EquivariantMelodyEncoder(**enc["config"]).to(device).eval()
+            self.melody_encoder.load_state_dict(enc["state_dict"])
+            self.melody_encoder_meta = dict(path=str(melody_encoder), **enc["metadata"])
         self.device = device
+        self.melody_comparison = melody_comparison
+        # Factors whose vectors live on a 12-step pitch-class circle: compare_songs takes the best cyclic shift.
+        self.cyclic_factors = ("pitch_intervals",) if melody_comparison != "embedding" else ()
         ckpt = torch.load(checkpoint, map_location=device, weights_only=True)
         self.meta = dict(ckpt["metadata"])
         config = dict(ckpt["config"])
@@ -130,11 +166,25 @@ class LearnedBackend:
         frames, valid, _ = frame_features(window.samples, window.valid_samples)
         if np.max(np.abs(window.samples)) < 1e-6 or window.valid_samples < 800:
             return {}, {"status": "unavailable", "reason": "silence_or_too_short"}
-        x = (self.encoder(window.samples, window.valid_samples, len(frames)) if self.encoder else
-             torch.tensor(frames[None], device=self.device))
+        layers = None
+        if self.model.mix_layers:
+            x, layers = self.encoder(window.samples, window.valid_samples, len(frames), layers=self.model.mix_layers)
+        elif self.encoder:
+            x = self.encoder(window.samples, window.valid_samples, len(frames))
+        else:
+            x = torch.tensor(frames[None], device=self.device)
         mask = torch.tensor(valid[None], device=self.device)
-        outputs = self.model(x, mask)
+        outputs = self.model(x, mask, layers)
         emb = {factor: out["embedding"][0].cpu().numpy() for factor, out in outputs.items() if factor in self.supported}
+        if self.cyclic_factors and "pitch_intervals" in emb:
+            # bin i = MIDI 24+i, so i mod 12 is the pitch class; 84 = unvoiced
+            from .melody_encoder import fold_pitch_classes
+            pc = fold_pitch_classes(torch.softmax(outputs["pitch_intervals"]["predictions"]["melody_pitch"], -1))*mask[..., None]
+            if self.melody_encoder is not None:
+                # (C, 12) with pitch class last; compare_songs rolls the last axis
+                emb["pitch_intervals"] = self.melody_encoder(pc, mask)[0].flatten().cpu().numpy()
+            else:
+                emb["pitch_intervals"] = pc[0].sum(0).cpu().numpy().astype(np.float32)
         info = dict(status="model_prediction_not_verified", source=self.meta["backbone"],
                     training_accompaniment_sources=self.meta.get("accompaniment_sources", []),
                     predictions={}, missing=["verified_main_melody", "verified_bass", "verified_chords"])
@@ -173,5 +223,7 @@ class LearnedBackend:
 
     def metadata(self):
         return dict(backend=self.name, checkpoint=self.checkpoint,checkpoint_sha256=self.checkpoint_sha256, supported=list(self.supported),
+                    melody_comparison=self.melody_comparison,
+                    melody_encoder=getattr(self, "melody_encoder_meta", None),
                     status="trained_smoke_model" if self.meta.get("smoke") else "trained_model",
                     training=self.meta)

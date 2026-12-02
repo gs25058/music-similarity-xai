@@ -80,19 +80,28 @@ class MertEncoder(nn.Module):
         x = {key: value.to(self.device_name) for key, value in x.items()}
         return self.model(**x, output_hidden_states=True).hidden_states
 
-    def forward(self, samples, valid_samples=None, total_frames=None):
+    def forward(self, samples, valid_samples=None, total_frames=None, layers=None):
+        """Last hidden layer on the 20 Hz grid, (1, T, D). With ``layers`` also returns
+        those hidden-state indices from the same pass, (1, len(layers), T, D)."""
         valid_samples = len(samples) if valid_samples is None else valid_samples
         if valid_samples < 800:
             raise ValueError("MERT needs at least 800 valid samples")
         grad = any(p.requires_grad for p in self.model.parameters())
-        with torch.set_grad_enabled(grad and self.training):
-            h = self.hidden_states(samples[:valid_samples])[-1]
-            valid_frames = max(1, int(np.ceil(valid_samples / 24000 * FPS)))
+        valid_frames = max(1, int(np.ceil(valid_samples / 24000 * FPS)))
+
+        def grid(h):
             h = F.interpolate(h.transpose(1, 2), size=valid_frames, mode="linear",
                               align_corners=False).transpose(1, 2)
             if total_frames and valid_frames < total_frames:
                 h = F.pad(h, (0, 0, 0, total_frames-valid_frames))
             return h
+
+        with torch.set_grad_enabled(grad and self.training):
+            hs = self.hidden_states(samples[:valid_samples])
+            last = grid(hs[-1])
+            if layers is None:
+                return last
+            return last, torch.stack([grid(hs[l]) for l in layers], 1)
 
 
 # Adapted from AMAAI-Lab/MERIT README at aa0039b4..., MIT.
@@ -146,7 +155,11 @@ class MeritBackend:
                     extract_layers=list(self.extract_layers), padding_policy="encode_actual_audio_only")
 
 
-def make_backend(name="dsp", checkpoint=None, device="cpu"):
+def make_backend(name="dsp", checkpoint=None, device="cpu", melody_comparison="embedding", melody_encoder=None):
+    if melody_encoder:
+        melody_comparison = "equivariant"
+    if melody_comparison != "embedding" and name != "ours":
+        raise ValueError("--melody-comparison applies only to the ours backend")
     if name == "dsp":
         return DSPBackend()
     if name == "merit":
@@ -155,5 +168,5 @@ def make_backend(name="dsp", checkpoint=None, device="cpu"):
         from .model import LearnedBackend
         if not checkpoint:
             raise ValueError("--checkpoint is required for ours")
-        return LearnedBackend(checkpoint, device)
+        return LearnedBackend(checkpoint, device, melody_comparison, melody_encoder)
     raise ValueError(name)

@@ -49,7 +49,8 @@ def compare_songs(a, b, backend, threshold=.8, top_k=20, weights=None, min_cover
         raise ValueError("Need positive, nonnegative factor weights")
     if any(key not in backend.supported for key in weights):
         raise ValueError("Weights include factors unavailable in this backend")
-    scores, masks = {}, {}
+    scores, masks, shifts = {}, {}, {}
+    cyclic = getattr(backend, "cyclic_factors", ())
     for factor in backend.supported:
         dimension = next((len(w["embeddings"][factor]) for song in (a, b) for w in song["windows"]
                           if factor in w["embeddings"]), None)
@@ -60,7 +61,16 @@ def compare_songs(a, b, backend, threshold=.8, top_k=20, weights=None, min_cover
             mats.append(np.stack([w["embeddings"].get(factor, np.zeros(dimension)) for w in song["windows"]]))
             valid.append(np.array([factor in w["embeddings"] for w in song["windows"]]))
         # Full matrix intentionally retained for transparent small/medium song evaluation.
-        scores[factor] = np.clip(mats[0] @ mats[1].T, -1, 1)
+        if factor in cyclic:
+            # Transposition-invariant: best of 12 cyclic pitch-class shifts of B; the shift is kept as evidence.
+            # vectors are (channels, 12) flattened with the pitch class last; roll that axis
+            a12, b12 = mats[0].reshape(len(mats[0]), -1, 12), mats[1].reshape(len(mats[1]), -1, 12)
+            stack = np.stack([np.einsum("acp,bcp->ab", a12, np.roll(b12, k, axis=-1)) for k in range(12)])
+            best = stack.argmax(0)
+            shifts[factor] = np.where(best > 6, best-12, best)  # semitones added to B to match A
+            scores[factor] = np.clip(stack.max(0), -1, 1)
+        else:
+            scores[factor] = np.clip(mats[0] @ mats[1].T, -1, 1)
         masks[factor] = valid[0][:, None] & valid[1][None, :]
     shape = (len(a["windows"]), len(b["windows"]))
     numerator, denominator = np.zeros(shape), np.zeros(shape)
@@ -111,6 +121,10 @@ def compare_songs(a, b, backend, threshold=.8, top_k=20, weights=None, min_cover
             values = [float(scores[factor][i, j]) for i, j in chain if factor in scores and masks[factor][i, j]]
             factor_scores[factor] = dict(status="available" if values else "unavailable",
                                          cosine=float(np.mean(values)) if values else None)
+            if factor in shifts and values:
+                moved = [int(shifts[factor][i, j]) for i, j in chain if masks[factor][i, j]]
+                factor_scores[factor].update(comparison="max_over_12_pitch_class_shifts",
+                                             b_shift_semitones=max(set(moved), key=moved.count))
         evidence.append(dict(evidence_id=f"E{index+1:03}", candidate_kind=candidate_kind, a=ai, b=bi, combined_cosine=float(score),
                              factors=factor_scores, window_pairs=[dict(a=i, b=j) for i, j in chain],
                              alignment=[dict(a={k: a["windows"][i][k] for k in ("start", "end")},

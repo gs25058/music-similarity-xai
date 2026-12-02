@@ -15,6 +15,9 @@ def model_arguments(p):
     p.add_argument("--backend", choices=["dsp", "merit", "ours"], default="dsp")
     p.add_argument("--checkpoint")
     p.add_argument("--device", default="cpu")
+    p.add_argument("--melody-encoder", help="ours only: equivariant melody encoder checkpoint (implies --melody-comparison equivariant)")
+    p.add_argument("--melody-comparison", choices=["embedding", "pitch_class_shift", "equivariant"], default="embedding",
+                   help="ours only: melody as learned embedding, or pitch-class profile compared under the best of 12 shifts")
 
 
 def main():
@@ -58,6 +61,10 @@ def main():
     training.add_argument("--max-pairs", type=int, default=0)
     training.add_argument("--max-windows-per-pair", type=int, default=0)
     training.add_argument("--smoke", action="store_true")
+    training.add_argument("--layer-mix", type=json.loads, help='JSON {factor: [MERT hidden-state indices]}, e.g. {"pitch_intervals":[2,3,4,5,6]}')
+    training.add_argument("--patience", type=int, default=0, help="Stop after this many epochs without validation improvement (0: off)")
+    training.add_argument("--teacher-map", help="teacher_map.json from scripts/render_melody_only.py: distil the melody head towards melody-only audio")
+    training.add_argument("--distill-weight", type=float, default=1.)
     evaluation = commands.add_parser("evaluate")
     evaluation.add_argument("--manifest", required=True)
     evaluation.add_argument("--out", required=True)
@@ -105,12 +112,12 @@ def main():
         print(json.dumps(dict(pairs=len(result["pairs"]))))
     elif command == "evaluate":
         from .evaluate import evaluate
-        backend = make_backend(args.pop("backend"), args.pop("checkpoint"), args["device"])
+        backend = make_backend(args.pop("backend"), args.pop("checkpoint"), args["device"], args.pop("melody_comparison"), args.pop("melody_encoder"))
         args["manifest_path"] = args.pop("manifest")
         result = evaluate(backend=backend, **args)
         print(json.dumps(result["factor_metrics"], ensure_ascii=False))
     else:
-        backend = make_backend(args["backend"], args["checkpoint"], args["device"])
+        backend = make_backend(args["backend"], args["checkpoint"], args["device"], args["melody_comparison"], args["melody_encoder"])
         structure = SongFormerStructure(args["songformer_python"], args["device"]) if args["songformer_python"] else None
         a, b = [analyze_song(args[side], backend, args["window"], args["hop"], structure) for side in ("a", "b")]
         comparison = compare_songs(a, b, backend, args["threshold"], args["top_k"],

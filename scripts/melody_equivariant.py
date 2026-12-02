@@ -1,0 +1,209 @@
+"""Stage 3 of the melody plan: equivariant pitch-class encoder trained with InfoNCE.
+
+dump:  run a trained FactorModel (frozen) over every train/validation window from the training
+       cache and store the folded pitch-class posterior (T, 12) of its melody-pitch head.
+train: train EquivariantMelodyEncoder. Each anchor A is contrasted against one positive B
+       (pitch target 1: transposed / tempo / instrument / disguised copies of the same crop) and
+       its hard negatives (pitch target 0: same accompaniment or same progression, different
+       melody), plus every other candidate in the batch. Similarity is the best of 12 cyclic
+       shifts, so transposition invariance is structural, not learned. The checkpoint with the
+       best validation pitch AUC is kept. Validation numbers only; test goes through evaluate.
+"""
+import argparse
+import collections
+import concurrent.futures
+import hashlib
+import json
+import random
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import numpy as np
+import torch
+from torch.nn import functional as F
+
+from src.melody_encoder import EquivariantMelodyEncoder, fold_pitch_classes, shift_similarity
+from src.model import FactorModel
+from src.train import alignment_specs, window_key
+
+FRAMES = 200
+
+
+def auc(pos, neg):
+    if not len(pos) or not len(neg):
+        return None
+    pos, neg = np.asarray(pos)[:, None], np.asarray(neg)[None, :]
+    return float(((pos > neg).sum()+.5*(pos == neg).sum())/(pos.size*neg.size))
+
+
+def plain(obj):
+    """JSON-only metadata, so the checkpoint loads with torch.load(weights_only=True)."""
+    return json.loads(json.dumps(obj, default=float))
+
+
+def feature_key(item, start):
+    key = window_key(item, start)
+    stat = Path(item["audio"]).stat()
+    return hashlib.sha256(repr((key, stat.st_size, stat.st_mtime_ns)).encode()).hexdigest()
+
+
+def dump(args):
+    m = json.loads(Path(args.manifest).read_text())
+    ck = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    model = FactorModel(**ck["config"]).to("cuda").eval()
+    model.load_state_dict(ck["state_dict"])
+    cache, out = Path(args.cache), Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    keys, index, examples = [], {}, collections.defaultdict(list)
+    for pair in m["pairs"]:
+        if pair["split"] not in ("train", "validation") or pair["targets"].get("pitch_intervals") is None:
+            continue
+        for spec in alignment_specs(pair):
+            ids = []
+            for side, item in ((0, pair["a"]), (1, pair["b"])):
+                fk = feature_key(item, spec[side])
+                if fk not in index:
+                    index[fk] = len(keys)
+                    keys.append(fk)
+                ids.append(index[fk])
+            examples[pair["split"]].append(dict(a=ids[0], b=ids[1], anchor=pair["a"]["audio"], kind=pair["kind"],
+                                                target=pair["targets"]["pitch_intervals"]))
+    print(f"{len(keys)} windows; " + ", ".join(f"{k} {len(v)} examples" for k, v in examples.items()), flush=True)
+    suffix = ".L"+"-".join(map(str, model.mix_layers))+".pt" if model.mix_layers else None
+
+    def load(fk):
+        x = torch.load(cache/(fk+".pt"), weights_only=True)
+        lab = torch.load(cache/(fk+".labels.pt"), weights_only=True)
+        mix = torch.load(cache/(fk+suffix), weights_only=True) if suffix else None
+        return x, mix, lab["valid"]
+
+    pc = np.zeros((len(keys), FRAMES, 12), np.float16)
+    valid = np.zeros((len(keys), FRAMES), bool)
+    started = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        for o in range(0, len(keys), 64):
+            batch = list(pool.map(load, keys[o:o+64]))
+            x = torch.stack([b[0] for b in batch]).cuda().float()
+            v = torch.stack([b[2] for b in batch]).cuda()
+            mix = torch.stack([b[1] for b in batch]).cuda().float() if suffix else None
+            with torch.no_grad():
+                logits = model(x, v, mix)["pitch_intervals"]["predictions"]["melody_pitch"]
+                p = fold_pitch_classes(torch.softmax(logits, -1))*v[..., None]
+            pc[o:o+len(batch)] = p.cpu().numpy().astype(np.float16)
+            valid[o:o+len(batch)] = v.cpu().numpy()
+            if (o//64) % 100 == 0:
+                print(f"{o+len(batch)}/{len(keys)} {time.perf_counter()-started:.0f}s", flush=True)
+    np.save(out/"pc.npy", pc)
+    np.save(out/"valid.npy", valid)
+    (out/"examples.json").write_text(json.dumps(dict(source_checkpoint=args.checkpoint, examples=examples))+"\n")
+
+
+def train(args):
+    torch.manual_seed(args.seed)
+    rng = random.Random(args.seed)
+    d = Path(args.out)
+    meta = json.loads((d/"examples.json").read_text())
+    pc = torch.from_numpy(np.load(d/"pc.npy")).cuda()
+    valid = torch.from_numpy(np.load(d/"valid.npy")).cuda()
+    groups = collections.defaultdict(lambda: dict(a=None, pos=[], neg=[]))
+    for e in meta["examples"]["train"]:
+        g = groups[e["anchor"]]
+        g["a"] = e["a"]
+        g["pos" if e["target"] == 1 else "neg"].append(e["b"])
+    anchors = [g for g in groups.values() if g["pos"]]
+    val = meta["examples"]["validation"]
+    print(f"{len(anchors)} train anchors ({sum(bool(g['neg']) for g in anchors)} with hard negatives), {len(val)} val pairs", flush=True)
+    enc = EquivariantMelodyEncoder(args.channels, args.out_channels).cuda()
+    opt = torch.optim.AdamW(enc.parameters(), lr=args.lr, weight_decay=1e-4)
+
+    def encode(ids):
+        ids = torch.as_tensor(ids, device="cuda")
+        return enc(pc[ids].float(), valid[ids])
+
+    def validate():
+        enc.eval()
+        ids = sorted({e[s] for e in val for s in ("a", "b")})
+        pos_of = {w: i for i, w in enumerate(ids)}
+        with torch.no_grad():
+            z = torch.cat([encode(ids[o:o+512]) for o in range(0, len(ids), 512)])
+            za = z[[pos_of[e["a"]] for e in val]]
+            zb = z[[pos_of[e["b"]] for e in val]]
+            score = torch.stack([(za*torch.roll(zb, k, -1)).sum((1, 2)) for k in range(12)]).max(0).values.cpu().numpy()
+        enc.train()
+        return score
+
+    def baseline():
+        prof = pc.float().sum(1)
+        prof = F.normalize(prof, dim=-1)
+        a = prof[[e["a"] for e in val]]
+        b = prof[[e["b"] for e in val]]
+        return torch.stack([(a*torch.roll(b, k, -1)).sum(-1) for k in range(12)]).max(0).values.cpu().numpy()
+
+    def metrics(score):
+        t = np.array([e["target"] for e in val])
+        kinds = np.array([e["kind"] for e in val])
+        return dict(pitch_auc=auc(score[t == 1], score[t == 0]),
+                    transpose_vs_hard_negative_auc=auc(score[kinds == "transpose"], score[kinds == "hard_negative"]),
+                    kind_mean={k: round(float(score[kinds == k].mean()), 3) for k in sorted(set(kinds))})
+
+    base = metrics(baseline())
+    print(json.dumps(dict(baseline_profile_shiftmax=base)), flush=True)
+    history, best = [], None
+    for epoch in range(args.epochs):
+        rng.shuffle(anchors)
+        losses = []
+        for o in range(0, len(anchors), args.batch_size):
+            batch = anchors[o:o+args.batch_size]
+            cand, labels = [], []
+            for g in batch:
+                labels.append(len(cand))
+                cand.append(rng.choice(g["pos"]))
+            for g in batch:
+                cand.extend(rng.sample(g["neg"], min(args.hard_negatives, len(g["neg"]))))
+            za, zc = encode([g["a"] for g in batch]), encode(cand)
+            sims, _ = shift_similarity(za, zc)
+            loss = F.cross_entropy(sims/args.temperature, torch.as_tensor(labels, device="cuda"))
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            losses.append(float(loss))
+        row = dict(epoch=epoch+1, train_loss=float(np.mean(losses)), **metrics(validate()))
+        history.append(row)
+        print(json.dumps({k: v for k, v in row.items() if k != "kind_mean"}), flush=True)
+        if best is None or row["pitch_auc"] > best["pitch_auc"]:
+            best = row
+            torch.save(dict(config=enc.config, state_dict=enc.state_dict(), metadata=plain(dict(
+                source_checkpoint=meta["source_checkpoint"], epoch=epoch+1, validation=row, baseline=base,
+                temperature=args.temperature, hard_negatives=args.hard_negatives, batch_size=args.batch_size,
+                lr=args.lr, seed=args.seed, input="folded melody-pitch posterior of the frozen source model"))),
+                args.checkpoint_out)
+    Path(args.checkpoint_out).with_suffix(".history.json").write_text(json.dumps(dict(
+        status="validation_selection_not_test", baseline_profile_shiftmax=base, best=best, history=history), indent=1)+"\n")
+    print(json.dumps(dict(best_epoch=best["epoch"], best=best, baseline=base)), flush=True)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("command", choices=["dump", "train"])
+    p.add_argument("--manifest", default="data/pop909_v2_subset300_20261121/manifest.json")
+    p.add_argument("--checkpoint", default="checkpoints/full/heads_mix.pt")
+    p.add_argument("--cache", default="checkpoints/full/feature_cache_95b220b46c07b4de")
+    p.add_argument("--out", default="checkpoints/melody_equivariant_20261201")
+    p.add_argument("--checkpoint-out", default="checkpoints/full/melody_equivariant.pt")
+    p.add_argument("--epochs", type=int, default=40)
+    p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--hard-negatives", type=int, default=2)
+    p.add_argument("--temperature", type=float, default=.1)
+    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--channels", type=int, default=32)
+    p.add_argument("--out-channels", type=int, default=32)
+    p.add_argument("--seed", type=int, default=0)
+    args = p.parse_args()
+    torch.set_num_threads(4)
+    (dump if args.command == "dump" else train)(args)
+
+
+if __name__ == "__main__":
+    main()
