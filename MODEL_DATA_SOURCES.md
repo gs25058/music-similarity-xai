@@ -11,6 +11,7 @@ Qwen 확장에서는 같은 `Qwen3.5-0.8B` 리비전에 선택적 LoRA를 학습
 | Qwen3.5-4B | 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a | [Apache-2.0](https://huggingface.co/Qwen/Qwen3.5-4B) | 전곡 논거에서 0.8B와 같은 자료·32 step으로 실제 학습한 비교 모델. Strata나 Qwen3.7로 변경한 것은 아님. |
 | MERT-v1-95M | `12af15fef9d0ac838c3f475bfbbf26d2060dd4f5` | [CC-BY-NC-4.0](https://huggingface.co/m-a-p/MERT-v1-95M) | 우리 모델의 공유 인코더. 768차원 프레임 특징, 고정 후 마지막 두 블록 해제 가능. |
 | MERT-v1-330M | `5240c2708a5acaee1007f43fb9735c7dcd0b78c9` | [CC-BY-NC-4.0](https://huggingface.co/m-a-p/MERT-v1-330M) | MERIT 공식 백본, 1024차원 5개 층 연결. |
+| MERT-v2-30s (MERT2) | `0c0c8c6f6e04dcc39d96f94e0be9978a74848906`, `model.safetensors` SHA-256 `e1643052104f24d4da39178b2253dfc8f7136a4999bd5541d3ec953f823d3c4f` | [CC-BY-NC-4.0](https://huggingface.co/m-a-p/MERT-v2-30s) | 가락 전사 소규모 비교 전용(`scripts/mert2_probe.py`). 24층 1024차원 25 Hz. 동적 코드(`modeling_mert2.py`, torchaudio 필요)를 읽어 확인한 뒤 별도 환경 `.venv-mert2`(transformers 4.53.2)에서만 실행. 본 모델에는 쓰지 않음. |
 | MERIT 공개 헤드 | `a85df30eca1ba112eb594285f3ba1d96488e7883` | [MIT](https://huggingface.co/amaai-lab/merit) | 선율·리듬·음색 128차원 헤드. 화성·베이스·구조 헤드로 해석하지 않음. |
 | SongFormer | `a75880ed1b7375ac71860ec6c4fc9c899cf99515` | [HF 카드](https://huggingface.co/ASLP-lab/SongFormer)에 별도 라이선스 태그 미표시. 공식 GitHub 코드의 CC-BY-4.0과 구분. | 공식 전체 곡 추론 패키지. 기능 라벨·경계는 비교 점수와 분리된 맥락. 내부 MuQ/MusicFM 관련 출처는 다운로드 패키지의 고지를 보존. |
 | Qwen3.5-0.8B | `2fc06364715b967f1860aea9cf38778875588b17` | [Apache-2.0](https://huggingface.co/Qwen/Qwen3.5-0.8B) | 로컬 한국어 판단. 가중치 고정, non-thinking, 비양자화. |
