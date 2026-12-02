@@ -170,7 +170,9 @@ def sequence_comparison(ordered):
         scope="approximate predicted/proxy bin patterns; not verified note alignment") for factor,values in scores.items()}
 
 
-def compact_evidence(comparison, backend=None, songs=None, calibration=None, limit=3, time_bins=6):
+def compact_evidence(comparison, backend=None, songs=None, calibration=None, limit=3, time_bins=6, melody_notes=None):
+    """``melody_notes`` ({"a": notes, "b": notes}, e.g. basic-pitch on separated vocals) fills
+    alignment.note_alignment with a note-level, transposition-aware alignment inside each evidence interval."""
     backend = copy.deepcopy(backend or comparison.get("backend_identity", {}))
     selected, aliases = representative_evidence(comparison["evidence"], limit)
     items = []
@@ -200,6 +202,9 @@ def compact_evidence(comparison, backend=None, songs=None, calibration=None, lim
                          duration_seconds={side: round(e[side]["end"]-e[side]["start"], 3) for side in ("a", "b")},
                          matched_windows=len(e.get("window_pairs", [])),
                          note_alignment=dict(status="unavailable"))
+        if melody_notes:
+            from .melody_alignment import align_melody
+            alignment["note_alignment"] = align_melody(melody_notes["a"], melody_notes["b"], e["a"], e["b"])
         factors = {}
         for name, value in e["factors"].items():
             available = value.get("cosine") is not None and value.get("status") != "unavailable"
@@ -240,7 +245,8 @@ def compact_evidence(comparison, backend=None, songs=None, calibration=None, lim
                    score_definition=SCORE_DEFINITION, selection=dict(method="bilateral_nms", overlap=.6, limit=limit),
                    validation_scope="predicted/derived evidence; no human-validated analyzer accuracy",
                    limitations=["structure_labels_are_context_only", "unavailable_is_not_low_similarity",
-                                "window_alignment_is_not_note_alignment"])
+                                "window_alignment_is_not_note_alignment" if not melody_notes else
+                                "note_alignment_uses_automatic_transcription_not_ground_truth"])
     return payload
 
 

@@ -53,3 +53,18 @@ def test_equivariant_encoder_rolls_with_input_and_shift_score_is_invariant():
         best, shift = shift_similarity(z[:1], z3[:1])
     assert abs(float(best)-1) < 1e-5 and int(shift) == -3
     assert torch.allclose(pc.sum(-1), 1-prob[..., 84], atol=1e-5)
+
+
+def test_note_alignment_reports_shift_pairs_and_tempo():
+    from src.melody_alignment import align_melody
+    tune = [60, 62, 64, 65, 67, 65, 64, 62, 60, 67]
+    a = [dict(start=1+.5*i, end=1.4+.5*i, pitch=p) for i, p in enumerate(tune)]
+    b = [dict(start=20+.25*i, end=20.2+.25*i, pitch=p-3) for i, p in enumerate(tune)]  # 3 down, twice as fast
+    b += [dict(start=10+.3*i, end=10.2+.3*i, pitch=40+7*i % 12) for i in range(6)]       # unrelated notes elsewhere
+    r = align_melody(a, b, dict(start=0, end=10), dict(start=19, end=30))
+    assert r["status"] == "aligned" and r["transposition_semitones"] == -3
+    assert r["aligned_notes"] == len(tune) and r["exact_after_shift"] == len(tune)
+    assert abs(r["tempo_ratio_b_over_a"]-.5) < 1e-6 and r["span_b"]["start"] == 20
+    assert r["note_pairs"][0]["a_pitch"] == "C4" and r["note_pairs"][0]["b_pitch"] == "A3"
+    assert "3반음 낮게" in r["summary_ko"] and r["same_pitch_class_after_shift"] == len(tune)
+    assert align_melody(a[:3], b, None, None)["status"] == "insufficient_notes"
