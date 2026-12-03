@@ -139,6 +139,50 @@ def transcription_noise(x, valid, pool, gen, args):
     return ((1-leak)*x+leak*other)*valid[..., None]
 
 
+def disguise(x, valid, gen, args):
+    """Plagiarism-like edits of positive candidates on the pitch-class posterior (cf. src/plagiarism_ops.py).
+
+    Note segments are runs of frames with the same top pitch class. pitch substitution: a fraction
+    of segments moves by +-1 or +-2 semitones (neighbour tones; timing kept). rhythm variation: a
+    fraction of segment boundaries moves by 1/4..3/4 of the neighbouring span (pitch order kept).
+    """
+    x = x.clone()
+    n = x.shape[0]
+    apply = torch.rand(n, generator=gen, device=x.device) < args.disguise_p
+    strength = args.disguise_min+(args.disguise_max-args.disguise_min)*torch.rand(n, generator=gen, device=x.device)
+    top = x.argmax(-1)
+    voiced = x.sum(-1) > .5
+    for i in torch.nonzero(apply).flatten().tolist():
+        t = top[i].tolist()
+        v = voiced[i].tolist()
+        segs, start = [], None
+        for f in range(len(t)+1):
+            boundary = f == len(t) or not v[f] or (start is not None and t[f] != t[start])
+            if start is not None and boundary:
+                segs.append((start, f))
+                start = None
+            if f < len(t) and v[f] and start is None:
+                start = f
+        if len(segs) < 3:
+            continue
+        k = max(1, int(round(float(strength[i])*len(segs))))
+        pick = torch.randperm(len(segs), generator=torch.Generator().manual_seed(int(torch.randint(0, 2**31, (1,), generator=gen, device=x.device))))
+        for j in pick[:k].tolist():  # pitch substitution
+            a, b = segs[j]
+            step = [1, -1, 2, -2][j % 4]
+            x[i, a:b] = torch.roll(x[i, a:b], step, -1)
+        for j in pick[k:2*k].tolist():  # rhythm variation: move the start of segment j
+            if 0 < j < len(segs)-1:
+                (pa, pb), (a, b) = segs[j-1], segs[j]
+                frac = [.25, .5, .75][j % 3]
+                new = pa+max(1, int(frac*(b-pa)))
+                if new < a:  # earlier: segment j takes frames from the previous one
+                    x[i, new:a] = x[i, a]
+                elif new > a and new < b:  # later: previous note is held longer
+                    x[i, a:new] = x[i, pa]
+    return x*valid[..., None]
+
+
 def train(args):
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
@@ -159,11 +203,14 @@ def train(args):
 
     gen = torch.Generator(device="cuda").manual_seed(args.seed)
 
-    def encode(ids, noisy=False):
+    def encode(ids, noisy=False, positive=None):
         ids = torch.as_tensor(ids, device="cuda")
         x = pc[ids].float()
         if noisy and args.noise:
             x = transcription_noise(x, valid[ids], pc, gen, args)
+        if positive is not None and args.disguise_p > 0:
+            mask = torch.as_tensor(positive, device="cuda")
+            x[mask] = disguise(x[mask], valid[ids][mask], gen, args)
         return enc(x, valid[ids])
 
     def validate():
@@ -206,7 +253,8 @@ def train(args):
                 cand.append(rng.choice(g["pos"]))
             for g in batch:
                 cand.extend(rng.sample(g["neg"], min(args.hard_negatives, len(g["neg"]))))
-            za, zc = encode([g["a"] for g in batch], True), encode(cand, True)
+            za = encode([g["a"] for g in batch], True)
+            zc = encode(cand, True, positive=[k < len(batch) for k in range(len(cand))])
             sims, _ = shift_similarity(za, zc)
             loss = F.cross_entropy(sims/args.temperature, torch.as_tensor(labels, device="cuda"))
             opt.zero_grad()
@@ -222,7 +270,9 @@ def train(args):
                 source_checkpoint=meta["source_checkpoint"], epoch=epoch+1, validation=row, baseline=base,
                 temperature=args.temperature, hard_negatives=args.hard_negatives, batch_size=args.batch_size,
                 lr=args.lr, seed=args.seed, noise=dict(enabled=args.noise, onehot=args.noise_onehot, drop=args.noise_drop,
-                wrong=args.noise_wrong, false=args.noise_false, leak_p=args.noise_leak_p, leak_max=args.noise_leak_max), input="folded melody-pitch posterior of the frozen source model"))),
+                wrong=args.noise_wrong, false=args.noise_false, leak_p=args.noise_leak_p, leak_max=args.noise_leak_max),
+                disguise=dict(p=args.disguise_p, strength=[args.disguise_min, args.disguise_max],
+                              ops=["pitch_substitution_neighbour_1_2", "rhythm_variation_boundary_shift"]), input="folded melody-pitch posterior of the frozen source model"))),
                 args.checkpoint_out)
     Path(args.checkpoint_out).with_suffix(".history.json").write_text(json.dumps(dict(
         status="validation_selection_not_test", baseline_profile_shiftmax=base, best=best, history=history), indent=1)+"\n")
@@ -246,6 +296,9 @@ def main():
     p.add_argument("--out-channels", type=int, default=32)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--noise", action="store_true", help="Corrupt training inputs like automatic transcription does")
+    p.add_argument("--disguise-p", type=float, default=0., help="Probability a positive candidate gets plagiarism-like edits")
+    p.add_argument("--disguise-min", type=float, default=.2)
+    p.add_argument("--disguise-max", type=float, default=.4)
     p.add_argument("--noise-onehot", type=float, default=.3, help="Probability an input is sharpened to one-hot")
     p.add_argument("--noise-drop", type=float, default=.15, help="Fraction of frames whose melody is dropped")
     p.add_argument("--noise-wrong", type=float, default=.15, help="Fraction of frames moved by +-1, 5 or 7 semitones")
