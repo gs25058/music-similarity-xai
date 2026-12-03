@@ -68,3 +68,27 @@ def test_note_alignment_reports_shift_pairs_and_tempo():
     assert r["note_pairs"][0]["a_pitch"] == "C4" and r["note_pairs"][0]["b_pitch"] == "A3"
     assert "3반음 낮게" in r["summary_ko"] and r["same_pitch_class_after_shift"] == len(tune)
     assert align_melody(a[:3], b, None, None)["status"] == "insufficient_notes"
+
+
+def test_key_element_inputs():
+    from src.key_elements import NgramCorpus, combination, describe_ko, interval_ngrams, salience, track_to_notes
+    midi = np.array([60.1]*5+[np.nan]+[62.0]*4+[64.]*1+[65.]*5)
+    conf = np.ones(len(midi))
+    notes = track_to_notes(midi, conf)
+    assert [n["pitch"] for n in notes] == [60, 62, 65]  # one-frame 64 is dropped
+    tune = [dict(start=i, end=i+1, pitch=p) for i, p in enumerate([60, 62, 64, 65, 67, 69])]
+    up = [dict(start=i, end=i+1, pitch=p+14) for i, p in enumerate([60, 62, 64, 65, 67, 69])]
+    assert interval_ngrams(tune) == interval_ngrams(up)  # transposition- and octave-invariant
+    corpus = NgramCorpus()
+    for _ in range(9):
+        corpus.add(tune)
+    rare = [dict(start=i, end=i+1, pitch=p) for i, p in enumerate([60, 61, 67, 66, 60, 71])]
+    assert corpus.rarity(rare)["mean_surprise_bits"] > corpus.rarity(tune)["mean_surprise_bits"]
+    starts = np.arange(100.)
+    S = np.full((100, 100), -1.)
+    S[5, [5, 40, 41, 70]] = [3, 2, 1.5, .9]
+    s = salience(S, 5, starts, 10., threshold=.5, song_seconds=110.)
+    assert s["repetitions"] == 2 and s["repetition_starts"] == [40., 70.]
+    c = combination(dict(melody=.9, rhythm=.1, harmony=None), dict(melody=.5, rhythm=.3, harmony=.2))
+    assert c["count"] == 1 and c["tested"] == ["melody", "rhythm"]
+    assert "회 더 반복" in describe_ko(dict(salience=s, rarity=corpus.rarity(tune), combination=c))
