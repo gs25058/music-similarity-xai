@@ -198,7 +198,25 @@ def train(args):
     anchors = [g for g in groups.values() if g["pos"]]
     val = meta["examples"]["validation"]
     print(f"{len(anchors)} train anchors ({sum(bool(g['neg']) for g in anchors)} with hard negatives), {len(val)} val pairs", flush=True)
+    vocal_val = []
+    if args.vocal_dir:
+        # repeated sections of real songs (scripts/mine_repeats.py): CREPE one-hot vocal windows
+        vd = Path(args.vocal_dir)
+        vmeta = json.loads((vd/"examples.json").read_text())
+        off = len(pc)
+        pc = torch.cat([pc, torch.from_numpy(np.load(vd/"pc.npy")).cuda().to(pc.dtype)])
+        valid = torch.cat([valid, torch.from_numpy(np.load(vd/"valid.npy")).cuda()])
+        vocal = [dict(a=e["a"]+off, pos=[x+off for x in e["pos"]], neg=[x+off for x in e["neg"]]) for e in vmeta["examples"]["train"]]
+        reps = max(1, round(args.vocal_fraction*len(anchors)/(max(1, len(vocal))*(1-args.vocal_fraction))))
+        anchors = anchors+vocal*reps
+        vocal_val = [dict(a=e["a"]+off, b=b+off, target=t) for e in vmeta["examples"]["validation"]
+                     for b, t in [(x, 1) for x in e["pos"]]+[(x, 0) for x in e["neg"]]]
+        print(f"vocal repeats: {len(vocal)} train anchors x{reps}, {len(vocal_val)} validation pairs", flush=True)
     enc = EquivariantMelodyEncoder(args.channels, args.out_channels).cuda()
+    if args.init:
+        init = torch.load(args.init, map_location="cuda", weights_only=True)
+        enc = EquivariantMelodyEncoder(**init["config"]).cuda()
+        enc.load_state_dict(init["state_dict"])
     opt = torch.optim.AdamW(enc.parameters(), lr=args.lr, weight_decay=1e-4)
 
     gen = torch.Generator(device="cuda").manual_seed(args.seed)
@@ -213,7 +231,7 @@ def train(args):
             x[mask] = disguise(x[mask], valid[ids][mask], gen, args)
         return enc(x, valid[ids])
 
-    def validate():
+    def validate(val=val):
         enc.eval()
         ids = sorted({e[s] for e in val for s in ("a", "b")})
         pos_of = {w: i for i, w in enumerate(ids)}
@@ -235,12 +253,27 @@ def train(args):
     def metrics(score):
         t = np.array([e["target"] for e in val])
         kinds = np.array([e["kind"] for e in val])
-        return dict(pitch_auc=auc(score[t == 1], score[t == 0]),
-                    transpose_vs_hard_negative_auc=auc(score[kinds == "transpose"], score[kinds == "hard_negative"]),
-                    kind_mean={k: round(float(score[kinds == k].mean()), 3) for k in sorted(set(kinds))})
+        out = dict(pitch_auc=auc(score[t == 1], score[t == 0]),
+                   transpose_vs_hard_negative_auc=auc(score[kinds == "transpose"], score[kinds == "hard_negative"]),
+                   kind_mean={k: round(float(score[kinds == k].mean()), 3) for k in sorted(set(kinds))})
+        if vocal_val:
+            vs = validate(vocal_val)
+            vt = np.array([e["target"] for e in vocal_val])
+            out["vocal_repeat_auc"] = auc(vs[vt == 1], vs[vt == 0])
+        return out
 
-    base = metrics(baseline())
-    print(json.dumps(dict(baseline_profile_shiftmax=base)), flush=True)
+    def better(row, best, start):
+        """Selection fixed in advance: with vocal repeats, the best FMA-validation repeat AUC among
+        epochs whose POP909 validation AUC stays within 0.02 of the starting model; else pitch AUC."""
+        if not vocal_val:
+            return best is None or row["pitch_auc"] > best["pitch_auc"]
+        if row["pitch_auc"] < start["pitch_auc"]-.02:
+            return False
+        return best is None or row["vocal_repeat_auc"] > best["vocal_repeat_auc"]
+
+    base = metrics(baseline()) if not vocal_val else None
+    start = metrics(validate())
+    print(json.dumps(dict(baseline_profile_shiftmax=base, start=start)), flush=True)
     history, best = [], None
     for epoch in range(args.epochs):
         rng.shuffle(anchors)
@@ -264,10 +297,11 @@ def train(args):
         row = dict(epoch=epoch+1, train_loss=float(np.mean(losses)), **metrics(validate()))
         history.append(row)
         print(json.dumps({k: v for k, v in row.items() if k != "kind_mean"}), flush=True)
-        if best is None or row["pitch_auc"] > best["pitch_auc"]:
+        if better(row, best, start):
             best = row
             torch.save(dict(config=enc.config, state_dict=enc.state_dict(), metadata=plain(dict(
                 source_checkpoint=meta["source_checkpoint"], epoch=epoch+1, validation=row, baseline=base,
+                init=args.init, vocal_dir=args.vocal_dir, vocal_fraction=args.vocal_fraction, start=start,
                 temperature=args.temperature, hard_negatives=args.hard_negatives, batch_size=args.batch_size,
                 lr=args.lr, seed=args.seed, noise=dict(enabled=args.noise, onehot=args.noise_onehot, drop=args.noise_drop,
                 wrong=args.noise_wrong, false=args.noise_false, leak_p=args.noise_leak_p, leak_max=args.noise_leak_max),
@@ -276,7 +310,10 @@ def train(args):
                 args.checkpoint_out)
     Path(args.checkpoint_out).with_suffix(".history.json").write_text(json.dumps(dict(
         status="validation_selection_not_test", baseline_profile_shiftmax=base, best=best, history=history), indent=1)+"\n")
-    print(json.dumps(dict(best_epoch=best["epoch"], best=best, baseline=base)), flush=True)
+    if best is None:
+        print("no epoch met the selection rule; no checkpoint written", flush=True)
+    else:
+        print(json.dumps(dict(best_epoch=best["epoch"], best=best, baseline=base)), flush=True)
 
 
 def main():
@@ -295,6 +332,9 @@ def main():
     p.add_argument("--channels", type=int, default=32)
     p.add_argument("--out-channels", type=int, default=32)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--init", default=None, help="Start from this encoder checkpoint")
+    p.add_argument("--vocal-dir", default=None, help="Repeated-section vocal pairs from scripts/mine_repeats.py")
+    p.add_argument("--vocal-fraction", type=float, default=.5, help="Share of vocal anchors per epoch")
     p.add_argument("--noise", action="store_true", help="Corrupt training inputs like automatic transcription does")
     p.add_argument("--disguise-p", type=float, default=0., help="Probability a positive candidate gets plagiarism-like edits")
     p.add_argument("--disguise-min", type=float, default=.2)
