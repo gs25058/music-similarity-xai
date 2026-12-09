@@ -30,26 +30,37 @@ def track_to_notes(midi, confidence, fps=20, threshold=.5, min_frames=2):
     return notes
 
 
-def interval_ngrams(notes, n=NGRAM):
-    """Transposition-invariant melodic n-grams; octave leaps are folded to pitch-class steps in -5..6."""
+def contour_class(step):
+    """Coarse step class: -2 leap down, -1 step down, 1 step up, 2 leap up (a step is 1-2 semitones)."""
+    return (2 if abs(step) > 2 else 1)*(1 if step > 0 else -1)
+
+
+def interval_ngrams(notes, n=NGRAM, alphabet="interval"):
+    """Transposition-invariant melodic n-grams; octave leaps are folded to pitch-class steps in -5..6.
+
+    alphabet "interval" keeps the folded semitone step, "contour" only its direction and step/leap.
+    """
     pitches = [x["pitch"] for x in sorted(notes, key=lambda x: x["start"])]
     steps = [((b-a+5) % 12)-5 for a, b in zip(pitches, pitches[1:]) if b != a]
+    steps = [s for s in steps if s != 0]
+    if alphabet == "contour":
+        steps = [contour_class(s) for s in steps]
     return [tuple(steps[i:i+n]) for i in range(len(steps)-n+1)]
 
 
 class NgramCorpus:
     """Interval n-gram counts over many melodies (document frequency: one count per melody)."""
-    def __init__(self, n=NGRAM):
-        self.n, self.df, self.documents = n, collections.Counter(), 0
+    def __init__(self, n=NGRAM, alphabet="interval"):
+        self.n, self.alphabet, self.df, self.documents = n, alphabet, collections.Counter(), 0
 
     def add(self, notes):
-        grams = set(interval_ngrams(notes, self.n))
+        grams = set(interval_ngrams(notes, self.n, self.alphabet))
         if grams:
             self.df.update(grams)
             self.documents += 1
 
     def rarity(self, notes):
-        grams = interval_ngrams(notes, self.n)
+        grams = interval_ngrams(notes, self.n, self.alphabet)
         if not grams or not self.documents:
             return dict(status="unavailable", ngrams=len(grams))
         surprise = [-math.log2((self.df[g]+.5)/(self.documents+1)) for g in grams]

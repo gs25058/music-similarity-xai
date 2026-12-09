@@ -106,24 +106,40 @@ def normalise(m, mask=None):
     return np.nan_to_num(out)
 
 
-def smith_waterman(norm, shift, theta=THETA, gap=GAP, change=SHIFT_PENALTY):
-    """Local path over the song-pair matrix; returns score and the list of (i, j) cells."""
+def sw_table(norm, shift, theta=THETA, gap=GAP, change=SHIFT_PENALTY):
+    """Smith-Waterman table over the song-pair matrix and the chosen step per cell (0 = start).
+
+    Steps 1:1, 1:2, 2:1; a 1:2 or 2:1 step costs ``gap``; changing the transposition between the
+    previous and the current cell costs ``change``. Row i depends only on rows i-1 and i-2, so each
+    row is computed at once. (Before 12/8 the transposition check compared the wrong cell, so
+    diagonal steps were never penalised.)
+    """
     n, m = norm.shape
     s = norm-theta
-    h = np.zeros((n+1, m+1))
-    back = np.zeros((n+1, m+1), int)
-    for i in range(1, n+1):
-        for j in range(1, m+1):
-            opts = [(0., 0)]
-            for k, (di, dj) in enumerate(((1, 1), (1, 2), (2, 1)), 1):
-                if i-di >= 0 and j-dj >= 0 and (i-di, j-dj) != (0, 0):
-                    pen = change*(shift[i-1, j-1] != shift[i-di, j-dj] if i-di > 0 and j-dj > 0 else 0)
-                    opts.append((h[i-di, j-dj]+s[i-1, j-1]-pen-(gap if k > 1 else 0), k))
-            h[i, j], back[i, j] = max(opts)
+    h = np.zeros((n+2, m+2))  # two padding rows/columns: h[i+2, j+2] is cell (i, j)
+    back = np.zeros((n, m), int)
+    sh = np.full((n+2, m+2), -1)
+    sh[2:, 2:] = shift
+    for i in range(n):
+        opts = [np.zeros(m)]
+        for di, dj in ((1, 1), (1, 2), (2, 1)):
+            prev = h[i+2-di, 2-dj:m+2-dj]
+            prev_shift = sh[i+2-di, 2-dj:m+2-dj]
+            pen = change*((prev_shift >= 0) & (prev_shift != shift[i]))
+            opts.append(prev+s[i]-pen-(gap if (di, dj) != (1, 1) else 0))
+        opts = np.stack(opts)
+        back[i] = opts.argmax(0)
+        h[i+2, 2:] = opts.max(0)
+    return h[2:, 2:], back
+
+
+def smith_waterman(norm, shift, theta=THETA, gap=GAP, change=SHIFT_PENALTY):
+    """Local path over the song-pair matrix; returns score and the list of (i, j) cells."""
+    h, back = sw_table(norm, shift, theta, gap, change)
     i, j = np.unravel_index(h.argmax(), h.shape)
     score, path = float(h[i, j]), []
-    while i > 0 and j > 0 and h[i, j] > 0:
-        path.append((i-1, j-1))
+    while i >= 0 and j >= 0 and h[i, j] > 0:
+        path.append((int(i), int(j)))
         k = back[i, j]
         if k == 0:
             break
