@@ -235,7 +235,10 @@ tests/               시간·패딩·정답 마스크·누출·근거 ID·데이
 third_party/licenses 원본 라이선스 고지
 reference_files/     선행연구 원문·요약
 docs/VALIDATION.md    실제 실행 명령·수치·검증 한계
+rag/                 판단 모델용 RAG 지식 카드(판례·실무 지침·음악학 개념)와 평가 세트 누수 목록
 ```
+
+RAG 지식 카드의 구성, 누수 차단 정책, 검수 절차는 [`rag/README.md`](rag/README.md)에 있다. 모든 카드는 아직 사람 검수 전이다.
 
 데이터·체크포인트·캐시·실험 결과는 `data/`, `models/`, `checkpoints/`, `.cache/`, `results/`에 저장하고 Git에서 제외한다. 공개 녹음·POP909의 작은 예제를 별도로 준비하려면 `python scripts/fetch_reference_examples.py --out results/reference_examples`를 사용한다. 녹음 크레딧과 다운로드 SHA-256도 함께 기록한다.
 
