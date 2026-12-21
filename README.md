@@ -6,7 +6,7 @@
 
 소스는 사용자 요청에 따라 `src/`에 둔다. 아래 명령은 **저장소 루트**에서 실행한다. 원문 문헌은 `reference_files/`(로컬 보관, Git 제외), 외부 코드 고지는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), 모델·데이터 버전은 [MODEL_DATA_SOURCES.md](MODEL_DATA_SOURCES.md), 실제 검증 결과는 [docs/VALIDATION.md](docs/VALIDATION.md)에 있다.
 
-지금까지 확인한 사실·시행착오, 현재 구현과 환경, 남은 연구 과제와 다음 작업은 [프로젝트 현황과 교훈](docs/PROJECT_STATUS.md)에 정리했다.
+지금까지 확인한 사실·시행착오, 현재 구현과 환경, 남은 연구 과제와 다음 작업은 [프로젝트 현황과 교훈](docs/PROJECT_STATUS.md)에 정리했다. 2026-12-21 기준의 최신 근황(곡 쌍 Qwen 판단, RAG, 남은 일, 사용자 결정)을 한 문서로 모은 요약은 [프로젝트 맥락 요약](docs/PROJECT_CONTEXT_20261221.md)에 있다.
 
 POP909 v2로 학습한 분석기(heads, ablation)의 평가와 MERT 층별 탐색 결과는 [분석기 본학습 결과](docs/ANALYZER_TRAINING_20261124.md)에 있다. 조옮김 불변 가락 비교(12 이동 최댓값, 등변 인코더)와 증류 실험은 [가락 비교 개선 실험](docs/MELODY_EMBEDDING_20261202.md)에 있다.
 
