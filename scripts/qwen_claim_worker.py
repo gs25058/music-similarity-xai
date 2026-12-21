@@ -51,7 +51,7 @@ def run_requests(request):
                     schema=dict(type="object",properties=dict(judgment=dict(type="string",enum=["high_similarity","review","low_similarity","insufficient_evidence"]),
                         evidence_ids=dict(type="array",items=dict(type="string",enum=ids or ["unused"]),maxItems=len(ids)),
                         explanation=dict(type="string",minLength=1,maxLength=400)),required=["judgment","evidence_ids","explanation"],additionalProperties=False)
-                elif payload.get("protocol")=="songpair_reasoning_v1":
+                elif str(payload.get("protocol","")).startswith("songpair_reasoning_"):
                     from src.songpair_reasoning import response_schema as songpair_schema
                     schema=songpair_schema(payload,dec.get("max_claims",10))
                 elif payload.get("protocol")=="song_reasoning_v1":
@@ -94,7 +94,7 @@ def run_requests(request):
                     from src.judge import validate_judgment
                     validate_judgment(value,item["legacy_input"])
                     validation=dict(valid=True,automatic_errors=[],claims=[],semantic_accuracy="not_measured_by_automatic_validation")
-                elif payload.get("protocol")=="songpair_reasoning_v1":
+                elif str(payload.get("protocol","")).startswith("songpair_reasoning_"):
                     from src.songpair_reasoning import validate_response as songpair_validate
                     validation=songpair_validate(value,payload)
                 elif payload.get("protocol")=="song_reasoning_v1":
@@ -122,7 +122,7 @@ def run_requests(request):
         results[-1]["metadata"]["generation_stop"]=generation_stop_args(processor)
         results[-1]["metadata"]["rendered_prompt_sha256"]=rendered_prompt_sha256
         results[-1]["metadata"]["implementation_sha256"]=implementation
-        if payload.get("protocol")=="songpair_reasoning_v1":
+        if str(payload.get("protocol","")).startswith("songpair_reasoning_"):
             results[-1]["metadata"]["rag"]=payload.get("rag_meta") or dict(enabled=False)
         if request.get("progress_file"):
             progress=Path(request["progress_file"])
