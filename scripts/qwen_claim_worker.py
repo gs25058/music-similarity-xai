@@ -18,7 +18,8 @@ def run_requests(request):
     cfg=request.get("config",{});dec=cfg.get("decoding",{})
     from src.evidence import file_digest
     implementation={k:file_digest(p) for k,p in dict(decoder="scripts/qwen_decoding.py",protocol="src/qwen_protocol.py",
-        validator="src/claims.py",song_reasoning="src/song_reasoning.py",song_scope="src/song_scope.py",songpair_reasoning="src/songpair_reasoning.py").items()}
+        validator="src/claims.py",song_reasoning="src/song_reasoning.py",song_scope="src/song_scope.py",songpair_reasoning="src/songpair_reasoning.py",
+        rag_context="src/rag_context.py",rag_corpus="src/rag_corpus.py").items() if Path(p).exists()}
     model,processor,load_meta=load_qwen(request.get("device","cpu"),cfg.get("adapter"),model_key=cfg.get("model_key"))
     connector=None
     if cfg.get("soft_tokens"):
@@ -121,6 +122,8 @@ def run_requests(request):
         results[-1]["metadata"]["generation_stop"]=generation_stop_args(processor)
         results[-1]["metadata"]["rendered_prompt_sha256"]=rendered_prompt_sha256
         results[-1]["metadata"]["implementation_sha256"]=implementation
+        if payload.get("protocol")=="songpair_reasoning_v1":
+            results[-1]["metadata"]["rag"]=payload.get("rag_meta") or dict(enabled=False)
         if request.get("progress_file"):
             progress=Path(request["progress_file"])
             progress.parent.mkdir(parents=True,exist_ok=True)

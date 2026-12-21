@@ -107,6 +107,22 @@ hits = BM25(chunks(pool)).search(query, k=3, factors=["harmony"])
 
 검색은 의존성 없는 BM25(한국어는 글자 2-gram)다. 카드 수가 수백 개를 넘거나 의미 검색이 필요해지면 임베딩 검색으로 바꾸되, 누수 필터(`retrievable`)는 검색 전에 그대로 적용한다.
 
+## 곡 쌍 판단(songpair_reasoning_v1)에 연결
+
+```bash
+python scripts/songpair_qwen.py run --rag off    --out-dir results/songpair_qwen/rag_off     # 기준선
+python scripts/songpair_qwen.py run --rag strict --out-dir results/songpair_qwen/rag_strict  # SMP 평가는 strict만
+python scripts/songpair_qwen.py report  --out-dir results/songpair_qwen/rag_strict
+python scripts/songpair_qwen.py compare --out-dir results/songpair_qwen/rag_off --compare-dir results/songpair_qwen/rag_strict
+```
+
+- `src/rag_context.py`가 검색한다. 순서는 누수 필터(`retrievable`, 판단 중인 두 곡을 `query_works`로) → 제외된 카드의 ID나 사건 이름을 언급한 chunk 제거 → BM25다.
+- 누수 등록부는 `rag/eval_registry`에 우리 평가용 SMP(`data/external/smp_dataset/smp_dataset.csv`, Hugging Face 판)를 코드에서 합친다. GitHub 판 등록부만으로는 Taurus / Stairway to Heaven 쌍이 잡히지 않는다. 카드 검증은 `rag/eval_registry`만 쓴다.
+- 질의는 고정된 음악 사실(`fact_catalog`)에서만 만든다. 곡 제목, 정답, 모델 출력은 쓰지 않는다. 요소마다 질의 하나로 서로 다른 카드에서 chunk 하나씩, 최대 `--rag-k`개를 가져온다.
+- 검색 결과는 프롬프트의 `knowledge` 구역에 들어가고, 모델은 `reasoning.knowledge_ids`로만 인용한다(입력에 들어간 chunk_id만 고를 수 있게 디코딩을 제약한다). 주장의 `evidence_ids`에는 넣을 수 없다. 검증기는 입력에 없는 chunk나 카드 ID를 인용하면 실패로 센다.
+- 실행 기록 `metadata.rag`에 카드·등록부 해시, 정책, 질의, 검색된 chunk_id, `uses_unreviewed_knowledge`를 남긴다. `--rag-reviewed-only`는 검수된 카드만 쓴다(지금은 0장).
+- `--rag off`의 프롬프트와 응답 형식은 연결 전과 바이트 단위로 같다.
+
 ## 사람이 검수할 것
 
 1. **판례 인용문 대조(우선순위 높음).** 86개 인용문 모두 `tool_extracted_unverified` 또는 `secondary_source_unverified`다. 카드마다 `review.checklist`에 확인할 항목을 적었다. 특히:

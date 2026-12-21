@@ -16,6 +16,15 @@ ALPHA = .05
 FACTOR_KO = {"melody": "가락", "harmony": "화성", "accompaniment_bass": "반주·베이스", "salience": "곡 안의 반복",
              "rarity": "음정 연쇄의 희소성", "reliability": "분석 신뢰도", "scope": "판단 범위"}
 SCOPES = ("local_passages", "multiple_passages", "undetermined")
+# Knowledge citations (src.rag_context): chunk ids "<card>#<n>"; a bare card id counts as a citation too.
+CHUNK_ID_RE = re.compile(r"\b(?:CASE|DOC|CONCEPT)-[A-Za-z0-9-]+(?:#\d+)?")
+
+
+def knowledge_ids(payload):
+    """Chunk ids actually placed in this input; ``None`` when retrieval is off (no ``knowledge`` key)."""
+    if "knowledge" not in payload:
+        return None
+    return [k["chunk_id"] for k in payload["knowledge"]]
 
 
 def fact_catalog(payload):
@@ -81,7 +90,7 @@ def response_schema(payload, max_claims=10):
     predicates = list(dict.fromkeys(f["predicate"] for f in facts))
     cids = [f"C{i:03}" for i in range(1, max_claims+1)]
     refs = dict(type="array", items=dict(type="string", enum=cids), maxItems=max_claims)
-    return dict(type="object", properties=dict(
+    schema = dict(type="object", properties=dict(
         claims=dict(type="array", minItems=1, maxItems=max_claims, items=dict(type="object", properties=dict(
             claim_id=dict(type="string", enum=cids),
             evidence_ids=dict(type="array", items=dict(type="string", enum=ids), minItems=1, maxItems=1),
@@ -96,6 +105,13 @@ def response_schema(payload, max_claims=10):
         verdict=dict(type="string", enum=list(VERDICTS)),
         explanation=dict(type="string", minLength=1, maxLength=1400)),
         required=["claims", "reasoning", "verdict", "explanation"], additionalProperties=False)
+    kids = knowledge_ids(payload)
+    if kids is not None:  # retrieval on: only chunks placed in this input can be cited
+        reasoning = schema["properties"]["reasoning"]
+        reasoning["properties"]["knowledge_ids"] = dict(type="array", items=dict(type="string", enum=kids or ["unused"]),
+                                                        maxItems=len(kids))
+        reasoning["required"].append("knowledge_ids")
+    return schema
 
 
 def validate_response(value, payload):
@@ -144,8 +160,31 @@ def validate_response(value, payload):
         error("insufficient_without_limits")
     if not any(c["evidence_ids"] == ["G005"] for c in seen.values()):
         error("scope_claim_missing", "G005")
-    return dict(valid=not errors, automatic_errors=errors, claims=list(seen), human_review_required=True,
-                semantic_accuracy="not_measured_by_automatic_validation")
+    kids = knowledge_ids(payload)
+    prose = " ".join(str(x) for x in [r.get("weighing", ""), value["explanation"]] +
+                     [c.get("statement", "") for c in seen.values()])
+    cited = list(r.get("knowledge_ids", []) or []) + CHUNK_ID_RE.findall(prose)
+    if kids is None:
+        if "knowledge_ids" in r or cited:
+            error("knowledge_citation_without_retrieval", sorted(set(map(str, cited))))
+    else:
+        if not isinstance(r.get("knowledge_ids"), list):
+            error("knowledge_ids_missing")
+        cards = {k.split("#")[0] for k in kids}
+        for k in dict.fromkeys(map(str, cited)):
+            if k not in kids and not ("#" not in k and k in cards):
+                error("unknown_knowledge_citation", k)
+    out = dict(valid=not errors, automatic_errors=errors, claims=list(seen), human_review_required=True,
+               semantic_accuracy="not_measured_by_automatic_validation")
+    if kids is not None:
+        out["knowledge_cited"] = [k for k in dict.fromkeys(map(str, cited)) if k in kids]
+    return out
+
+
+KNOWLEDGE_RULES = """
+- knowledge: 판례·실무 지침·음악학 개념 카드에서 검색한 참고 자료입니다. 모두 사람 검수 전이며 이 두 곡에 대한 자료가 아닙니다.
+knowledge는 근거를 해석하는 규칙과 법리의 참고로만 쓰세요. pair·passages의 측정값과 facts의 주장·역할을 바꾸거나 새 음악 근거로 쓰지 마세요.
+참고한 자료는 reasoning.knowledge_ids에 chunk_id로 적으세요. 주장의 evidence_ids에는 knowledge를 넣을 수 없습니다. 입력에 없는 chunk_id는 쓰지 마세요."""
 
 
 def messages(payload):
@@ -160,6 +199,10 @@ high_similarity는 가락과 다른 요소의 지지가 함께 있을 때만 쓰
 explanation에는 어느 구간이 어떻게 대응하는지, 무엇이 반대 근거인지, 결론을 어디까지 말할 수 있는지를 자연스러운 한국어 문단으로 쓰세요."""
     facts = [{k: v for k, v in f.items() if k != "review_priority"} for f in fact_catalog(payload)]
     content = dict(songs=payload["songs"], pair=payload["pair"], passages=payload["passages"], facts=facts)
+    if knowledge_ids(payload) is not None:
+        system += KNOWLEDGE_RULES
+        content["knowledge"] = [{k: x[k] for k in ("chunk_id", "kind", "section", "review_status", "text")}
+                                for x in payload["knowledge"]]
     return [{"role": "system", "content": [{"type": "text", "text": system}]},
             {"role": "user", "content": [{"type": "text", "text": json.dumps(content, ensure_ascii=False, separators=(",", ":"))}]}]
 

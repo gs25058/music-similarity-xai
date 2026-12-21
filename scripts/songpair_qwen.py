@@ -173,11 +173,37 @@ def build(args):
     print(f"wrote {len(cases)} cases to {args.cases}")
 
 
+def attach_knowledge(cases, mode, k=3, reviewed_only=False, allow_nonstrict_eval=False):
+    """Add retrieved knowledge to each payload. ``mode="off"`` leaves payloads untouched (baseline)."""
+    from src.rag_context import RAG_MODES, retrieve
+    from src.songpair_reasoning import fact_catalog
+    if mode not in RAG_MODES:
+        raise ValueError(mode)
+    if mode == "off":
+        return cases
+    # Every case here is built from SMP pairs (annotated or re-paired), i.e. evaluation data.
+    if mode != "strict" and not allow_nonstrict_eval and any(c["kind"] in ("annotated_pair", "mismatched_pair") for c in cases):
+        raise SystemExit(f"--rag {mode} on SMP evaluation cases leaks held-out cards; use strict or --allow-nonstrict-eval")
+    out = []
+    for c in cases:
+        payload = dict(c["payload"])
+        # Facts are frozen from the music evidence alone before retrieval; the query never sees titles,
+        # annotations or model output.
+        payload["knowledge"], payload["rag_meta"] = retrieve(payload, fact_catalog(c["payload"]), policy=mode, k=k,
+                                                             reviewed_only=reviewed_only)
+        out.append({**c, "payload": payload})
+    return out
+
+
 def run(args):
     cases = json.loads(Path(args.cases).read_text())
+    cases = attach_knowledge(cases, args.rag, args.rag_k, args.rag_reviewed_only, args.allow_nonstrict_eval)
     gpus = args.gpus.split(",")
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    (out/"rag_manifest.json").write_text(json.dumps(dict(
+        mode=args.rag, k=args.rag_k, reviewed_only=args.rag_reviewed_only,
+        cases={c["case_id"]: c["payload"].get("rag_meta") for c in cases}), ensure_ascii=False, indent=1)+"\n")
     cfg = dict(model_key=args.model_key, decoding=dict(json_constraints=True, prose_filter="korean", forbid_numeric_prose=False,
                                                        repetition_penalty=1.05, no_repeat_ngram=0, max_new_tokens=2304,
                                                        max_claims=10, max_retries=1))
@@ -208,8 +234,9 @@ def report(args):
 
         def hits(p):
             return any(p["a"][0]-5 <= ta <= p["a"][1]+5 and p["b"][0]-5 <= tb <= p["b"][1]+5 for ta, tb in c["evaluation_only"]["annotations"])
-        cited = []
+        cited, kcited = [], []
         if resp:
+            kcited = list(dict.fromkeys(resp["reasoning"].get("knowledge_ids", [])))
             byid = {x["claim_id"]: x for x in resp["claims"]}
             prim = [byid[i] for i in resp["reasoning"]["primary_claim_ids"] if i in byid]
             cited = sorted({e for x in prim for e in x["evidence_ids"] if e.startswith("E")})
@@ -219,7 +246,10 @@ def report(args):
                          passages_hitting_annotation=[k for k, p in passages.items() if hits(p)],
                          primary_cited_passages=cited,
                          primary_cites_annotated=bool(set(cited) & {k for k, p in passages.items() if hits(p)}),
-                         melody_p=c["payload"]["pair"]["melody"]["p"], seconds=r["metadata"]["case_seconds"]))
+                         melody_p=c["payload"]["pair"]["melody"]["p"], seconds=r["metadata"]["case_seconds"],
+                         evidence_cited=sorted({e for x in (resp["claims"] if resp else []) for e in x["evidence_ids"]}),
+                         knowledge_retrieved=[h["chunk_id"] for h in (r["metadata"].get("rag") or {}).get("retrieved", [])],
+                         knowledge_cited=kcited))
     def tab(sel):
         out = dict(n=len(sel), valid=sum(r["success"] for r in sel))
         for v in ("high_similarity", "review", "low_similarity", "insufficient_evidence", None):
@@ -232,13 +262,39 @@ def report(args):
     summary["localisation"] = dict(cases_with_a_passage_on_annotation=sum(bool(r["passages_hitting_annotation"]) for r in ann),
                                    primary_claims_cite_annotated_passage=sum(r["primary_cites_annotated"] for r in ann), n=len(ann))
     summary["median_seconds_per_case"] = float(np.median([r["seconds"] for r in rows])) if rows else None
+    rag = [r["metadata"].get("rag") or dict(enabled=False) for r in results]
+    on = [m for m in rag if m.get("enabled")]
+    summary["rag"] = dict(enabled=bool(on), policy=sorted({m["policy"] for m in on}), cards_sha256=sorted({m["cards_sha256"] for m in on}),
+                          uses_unreviewed_knowledge=any(m.get("uses_unreviewed_knowledge") for m in on),
+                          cases_citing_knowledge=sum(bool(r["knowledge_cited"]) for r in rows))
     Path(args.out_dir, "report.json").write_text(json.dumps(dict(summary=summary, rows=rows), ensure_ascii=False, indent=1)+"\n")
+    print(json.dumps(summary, ensure_ascii=False, indent=1))
+
+
+def compare(args):
+    """Same cases, two runs (e.g. --rag off vs strict): per-case verdict, evidence and knowledge differences."""
+    a = {r["case_id"]: r for r in json.loads(Path(args.out_dir, "report.json").read_text())["rows"]}
+    b = {r["case_id"]: r for r in json.loads(Path(args.compare_dir, "report.json").read_text())["rows"]}
+    rows = []
+    for cid in sorted(set(a) & set(b)):
+        x, y = a[cid], b[cid]
+        rows.append(dict(case_id=cid, kind=x["kind"], relation=x["relation"], verdict=[x["verdict"], y["verdict"]],
+                         valid=[x["success"], y["success"]], primary_cites_annotated=[x["primary_cites_annotated"], y["primary_cites_annotated"]],
+                         evidence_only_a=sorted(set(x["evidence_cited"]) - set(y["evidence_cited"])),
+                         evidence_only_b=sorted(set(y["evidence_cited"]) - set(x["evidence_cited"])),
+                         knowledge_cited=[x["knowledge_cited"], y["knowledge_cited"]]))
+    summary = dict(n=len(rows), verdict_changed=sum(r["verdict"][0] != r["verdict"][1] for r in rows),
+                   valid=[sum(r["valid"][i] for r in rows) for i in (0, 1)],
+                   primary_cites_annotated=[sum(r["primary_cites_annotated"][i] for r in rows) for i in (0, 1)],
+                   evidence_set_changed=sum(bool(r["evidence_only_a"] or r["evidence_only_b"]) for r in rows),
+                   runs=[args.out_dir, args.compare_dir])
+    Path(args.compare_dir, "compare.json").write_text(json.dumps(dict(summary=summary, rows=rows), ensure_ascii=False, indent=1)+"\n")
     print(json.dumps(summary, ensure_ascii=False, indent=1))
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("command", choices=["build", "run", "report"])
+    p.add_argument("command", choices=["build", "run", "report", "compare"])
     p.add_argument("--features", default="results/full/songpair/features")
     p.add_argument("--encoder", default="checkpoints/full/melody_equivariant.pt")
     p.add_argument("--heads", default="checkpoints/full/heads_mix.pt")
@@ -255,9 +311,15 @@ def main():
     p.add_argument("--model-key", default="qwen4b")
     p.add_argument("--qwen-python", default=".venv-qwen/bin/python")
     p.add_argument("--gpus", default="0")
+    p.add_argument("--rag", default="off", choices=["off", "strict", "pair", "none"],
+                   help="knowledge retrieval: off (baseline) or a leakage policy; SMP evaluation requires strict")
+    p.add_argument("--rag-k", type=int, default=3)
+    p.add_argument("--rag-reviewed-only", action="store_true", help="retrieve only human_reviewed cards")
+    p.add_argument("--allow-nonstrict-eval", action="store_true")
+    p.add_argument("--compare-dir", help="compare: second run directory (out-dir is the first)")
     args = p.parse_args()
     Path(args.cases).parent.mkdir(parents=True, exist_ok=True)
-    dict(build=build, run=run, report=report)[args.command](args)
+    dict(build=build, run=run, report=report, compare=compare)[args.command](args)
 
 
 if __name__ == "__main__":
