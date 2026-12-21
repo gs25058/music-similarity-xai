@@ -45,6 +45,44 @@ def head_embeddings(path, starts, head, device):
     return out
 
 
+class FactorScorer:
+    """Per-factor song-pair matrices and Smith-Waterman scores (melody, harmony, accompaniment/bass)."""
+
+    def __init__(self, songs, heads, features, device):
+        self.songs, self.heads, self.fd, self.dev, self.cache = songs, heads, Path(features), device, {}
+
+    def embs(self, song):
+        if song not in self.cache:
+            st = self.songs.get(song)["starts"]
+            self.cache[song] = {f: head_embeddings(self.fd/f"{song}.npz", st, self.heads[f], self.dev) for f in ("harmony", "accompaniment_bass")}
+        return self.cache[song]
+
+    def matrices(self, a, b):
+        A, B = self.songs.get(a), self.songs.get(b)
+        _, shift, _ = route_matrix(A, B, 10.)
+        mel = np.mean([normalise(*route_matrix(A, B, L)[::2]) for L in SCALES], 0)
+        mats = dict(melody=(mel, shift))
+        EA, EB = self.embs(a), self.embs(b)
+        zero = np.zeros_like(shift)
+        for f in ("harmony", "accompaniment_bass"):
+            mats[f] = (np.mean([normalise(EA[f][L] @ EB[f][L].T) for L in SCALES], 0), zero)
+        return mats
+
+    def scores(self, a, b, mats=None):
+        A, B = self.songs.get(a), self.songs.get(b)
+        mats = mats or self.matrices(a, b)
+        n = min(mats["melody"][0].shape)
+        out = {}
+        for f, (m, sh) in mats.items():
+            sc, path = smith_waterman(m, sh)
+            span = None
+            if path:
+                (i0, j0), (i1, j1) = path[0], path[-1]
+                span = dict(a=[float(A["starts"][i0]), float(A["starts"][i1]+10)], b=[float(B["starts"][j0]), float(B["starts"][j1]+10)])
+            out[f] = dict(sw_norm=sc/max(1, n), path_cells=len(path), span=span)
+        return out
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--features", default="results/full/songpair/features")
@@ -79,32 +117,8 @@ def main():
                                                          ta=[], tb=[]))
             pairs[int(r["pair_number"])]["ta"] += json.loads(r["ori_times"])
             pairs[int(r["pair_number"])]["tb"] += json.loads(r["comp_times"])
-    emb_cache = {}
-    def embs(song):
-        if song not in emb_cache:
-            st = songs.get(song)["starts"]
-            emb_cache[song] = {f: head_embeddings(fd/f"{song}.npz", st, heads[f], dev) for f in ("harmony", "accompaniment_bass")}
-        return emb_cache[song]
-
-    def factor_scores(a, b):
-        A, B = songs.get(a), songs.get(b)
-        out = {}
-        _, shift, _ = route_matrix(A, B, 10.)
-        mel = np.mean([normalise(*route_matrix(A, B, L)[::2]) for L in SCALES], 0)
-        mats = dict(melody=(mel, shift))
-        EA, EB = embs(a), embs(b)
-        zero = np.zeros_like(shift)
-        for f in ("harmony", "accompaniment_bass"):
-            mats[f] = (np.mean([normalise(EA[f][L] @ EB[f][L].T) for L in SCALES], 0), zero)
-        n = min(mel.shape)
-        for f, (m, sh) in mats.items():
-            sc, path = smith_waterman(m, sh)
-            span = None
-            if path:
-                (i0, j0), (i1, j1) = path[0], path[-1]
-                span = dict(a=[float(A["starts"][i0]), float(A["starts"][i1]+10)], b=[float(B["starts"][j0]), float(B["starts"][j1]+10)])
-            out[f] = dict(sw_norm=sc/max(1, n), path_cells=len(path), span=span)
-        return out
+    scorer = FactorScorer(songs, heads, fd, dev)
+    factor_scores = scorer.scores
 
     rng = np.random.default_rng(args.seed)
     artists = {s["id"]: s.get("artist") for s in json.loads(Path("results/full/songpair/songs.json").read_text())}
