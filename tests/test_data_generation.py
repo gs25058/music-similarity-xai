@@ -277,3 +277,30 @@ def test_fluidsynth_render_keeps_score_timeline(tmp_path):
     audio, sr = sf.read(item["audio"])
     assert sr == 24000 and len(audio) == round(r["duration"]*sr) and np.abs(audio).max() > .1
     assert item["render"]["soundfont"] == "fluidr3"
+
+
+def test_flac_holds_the_same_samples_as_wav_and_wav_bytes_are_unchanged(tmp_path):
+    import io
+    import soundfile as sf
+    from src.data import materialize_record, render
+    from src.render import Renderer
+    r = hard_negative(compose(5))  # contains tiny negative values where libsndfile's FLAC/WAV rounding differ
+    wav = materialize_record(r, tmp_path, "w")["audio"]
+    flac = materialize_record(r, tmp_path, "f", Renderer("oscillator", audio_format="flac"))["audio"]
+    assert wav.endswith(".wav") and flac.endswith(".flac")
+    assert np.array_equal(sf.read(wav, dtype="int16")[0], sf.read(flac, dtype="int16")[0])
+    reference = io.BytesIO()
+    sf.write(reference, render(r), 24000, format="WAV", subtype="PCM_16")  # the pre-FLAC write path
+    assert open(wav, "rb").read() == reference.getvalue()
+    with pytest.raises(ValueError):
+        Renderer("oscillator", audio_format="mp3")
+
+
+def test_parallel_map_preserves_order_and_equals_serial():
+    from src.prepare import _parallel_map
+    items = list(range(23))
+    assert _parallel_map(_square, items, 1) == _parallel_map(_square, items, 4) == [i*i for i in items]
+
+
+def _square(x):
+    return x*x

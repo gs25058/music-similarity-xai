@@ -337,9 +337,19 @@ def materialize_record(record, root, name, renderer=None, spec=None):
     else:
         record = {**record, "render": spec}
         audio = renderer.render(record, spec, root)
-    sf.write(root/(name+".wav"), audio, 24000)
+    audio_path = root/(name+"."+(renderer.audio_format if renderer is not None else "wav"))
+    if audio_path.suffix == ".wav":
+        sf.write(audio_path, audio, 24000, subtype="PCM_16")  # unchanged path: byte-identical to earlier corpora
+    else:
+        # libsndfile quantises float differently for FLAC than for WAV (off by one LSB). Store the exact
+        # integers the WAV path produces, so a FLAC corpus holds the same samples as the WAV corpus.
+        import io
+        buffer = io.BytesIO()
+        sf.write(buffer, audio, 24000, format="WAV", subtype="PCM_16")
+        buffer.seek(0)
+        sf.write(audio_path, sf.read(buffer, dtype="int16")[0], 24000, subtype="PCM_16")
     save_json(root/(name+".json"), record)
-    out = dict(audio=str((root/(name+".wav")).resolve()), annotation=str((root/(name+".json")).resolve()))
+    out = dict(audio=str(audio_path.resolve()), annotation=str((root/(name+".json")).resolve()))
     if spec is not None:
         out["render"] = spec
     return out

@@ -112,8 +112,8 @@ def intervention_cases(payload):
 def prepare_pilot(manifest_path,out,backend,max_per_split=3,evidence_limit=2,time_bins=6,reports=None,supervise_rule_verdict=False):
     from .compare import analyze_song,compare_songs,public_song
     from .judge import evidence_payload
-    from .train import audit_manifest
-    manifest=json.loads(Path(manifest_path).read_text());audit_manifest(manifest)
+    from .train import assert_trainable,audit_manifest
+    manifest=assert_trainable(json.loads(Path(manifest_path).read_text()));audit_manifest(manifest)
     out=Path(out);out.mkdir(parents=True,exist_ok=True)
     # Connected components across ALL manifest pairs, before any sampling or
     # intervention. Derived examples never get a new independently split ID.

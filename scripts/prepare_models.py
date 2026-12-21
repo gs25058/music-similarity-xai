@@ -8,7 +8,7 @@ from huggingface_hub import snapshot_download
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("components", nargs="+", choices=["mert95", "mert330", "merit_heads", "songformer", "qwen","qwen4b"])
+    p.add_argument("components", nargs="+", choices=["mert95", "mert330", "merit_heads", "songformer", "qwen", "qwen4b", "qwen27b"])
     args = p.parse_args()
     specs = json.loads(Path("configs/model_versions.json").read_text())
     components = list(args.components)

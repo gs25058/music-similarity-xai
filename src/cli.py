@@ -15,6 +15,9 @@ def model_arguments(p):
     p.add_argument("--backend", choices=["dsp", "merit", "ours"], default="dsp")
     p.add_argument("--checkpoint")
     p.add_argument("--device", default="cpu")
+    p.add_argument("--melody-encoder", help="ours only: equivariant melody encoder checkpoint (implies --melody-comparison equivariant)")
+    p.add_argument("--melody-comparison", choices=["embedding", "pitch_class_shift", "equivariant"], default="embedding",
+                   help="ours only: melody as learned embedding, or pitch-class profile compared under the best of 12 shifts")
 
 
 def main():
@@ -58,12 +61,20 @@ def main():
     training.add_argument("--max-pairs", type=int, default=0)
     training.add_argument("--max-windows-per-pair", type=int, default=0)
     training.add_argument("--smoke", action="store_true")
+    training.add_argument("--layer-mix", type=json.loads, help='JSON {factor: [MERT hidden-state indices]}, e.g. {"pitch_intervals":[2,3,4,5,6]}')
+    training.add_argument("--patience", type=int, default=0, help="Stop after this many epochs without validation improvement (0: off)")
+    training.add_argument("--teacher-map", help="teacher_map.json from scripts/render_melody_only.py: distil the melody head towards melody-only audio")
+    training.add_argument("--distill-weight", type=float, default=1.)
     evaluation = commands.add_parser("evaluate")
     evaluation.add_argument("--manifest", required=True)
     evaluation.add_argument("--out", required=True)
     evaluation.add_argument("--split", choices=["validation", "test"], default="test")
     evaluation.add_argument("--threshold", type=float, default=.8)
     evaluation.add_argument("--max-pairs", type=int, default=0)
+    evaluation.add_argument("--pairs-per-kind", type=int, default=0,
+                            help="Seeded random sample of at most N pairs of each kind (0 = all)")
+    evaluation.add_argument("--max-insertion-cases", type=int, default=0)
+    evaluation.add_argument("--sample-seed", type=int, default=0)
     evaluation.add_argument("--judge", choices=["rule", "qwen"], default="rule")
     evaluation.add_argument("--qwen-python")
     evaluation.add_argument("--judge-cases", type=int, default=2)
@@ -81,6 +92,8 @@ def main():
     prepare.add_argument("--disguise-levels", type=float, nargs="*", default=[],
                          help="Simulated-plagiarism ladder per crop; targets use corpus-relative cut-offs")
     prepare.add_argument("--renderer", choices=["oscillator", "fluidsynth"], default="oscillator")
+    prepare.add_argument("--audio-format", choices=["wav", "flac"], default="wav")
+    prepare.add_argument("--workers", type=int, default=1, help="Forked processes rendering songs in parallel")
     prepare.add_argument("--seed", type=int, default=42)
     args = vars(p.parse_args())
     command = args.pop("command")
@@ -99,12 +112,12 @@ def main():
         print(json.dumps(dict(pairs=len(result["pairs"]))))
     elif command == "evaluate":
         from .evaluate import evaluate
-        backend = make_backend(args.pop("backend"), args.pop("checkpoint"), args["device"])
+        backend = make_backend(args.pop("backend"), args.pop("checkpoint"), args["device"], args.pop("melody_comparison"), args.pop("melody_encoder"))
         args["manifest_path"] = args.pop("manifest")
         result = evaluate(backend=backend, **args)
         print(json.dumps(result["factor_metrics"], ensure_ascii=False))
     else:
-        backend = make_backend(args["backend"], args["checkpoint"], args["device"])
+        backend = make_backend(args["backend"], args["checkpoint"], args["device"], args["melody_comparison"], args["melody_encoder"])
         structure = SongFormerStructure(args["songformer_python"], args["device"]) if args["songformer_python"] else None
         a, b = [analyze_song(args[side], backend, args["window"], args["hop"], structure) for side in ("a", "b")]
         comparison = compare_songs(a, b, backend, args["threshold"], args["top_k"],

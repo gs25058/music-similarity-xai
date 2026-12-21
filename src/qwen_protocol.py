@@ -41,6 +41,9 @@ def prompt_content(payload):
 
 
 def messages_for(payload):
+    if payload.get("protocol")=="songpair_reasoning_v1":
+        from .songpair_reasoning import messages
+        return messages(payload)
     if payload.get("protocol")=="song_reasoning_v1":
         from .song_reasoning import reasoning_messages
         return reasoning_messages(payload)

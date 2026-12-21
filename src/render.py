@@ -12,6 +12,7 @@ Policy (docs/DATA_STRATEGY.md 4.2/4.3):
   different music, same sound), so sound similarity cannot predict the label.
 """
 import hashlib
+import os
 import shutil
 import subprocess
 import tempfile
@@ -51,10 +52,12 @@ def _key(text):
 
 
 class Renderer:
-    def __init__(self, engine="oscillator", seed=0, split_soundfonts=None):
+    def __init__(self, engine="oscillator", seed=0, split_soundfonts=None, audio_format="wav"):
         if engine not in ("oscillator", "fluidsynth"):
             raise ValueError(f"Unknown render engine {engine}")
-        self.engine, self.seed = engine, seed
+        if audio_format not in ("wav", "flac"):
+            raise ValueError(f"Unknown audio format {audio_format}")
+        self.engine, self.seed, self.audio_format = engine, seed, audio_format
         self.split_soundfonts = dict(split_soundfonts or HELD_OUT)
         if engine == "fluidsynth":
             if shutil.which("fluidsynth") is None:
@@ -65,8 +68,8 @@ class Renderer:
 
     def describe(self):
         if self.engine == "oscillator":
-            return dict(engine="oscillator", version=RENDER_VERSION)
-        return dict(engine="fluidsynth", version=RENDER_VERSION, split_soundfonts=self.split_soundfonts,
+            return dict(engine="oscillator", version=RENDER_VERSION, audio_format=self.audio_format)
+        return dict(engine="fluidsynth", version=RENDER_VERSION, audio_format=self.audio_format, split_soundfonts=self.split_soundfonts,
                     soundfont_sha256={n: _sha(SOUNDFONTS[n]) for n in set(self.split_soundfonts.values())},
                     fluidsynth=subprocess.run(["fluidsynth", "--version"], capture_output=True, text=True).stdout.split("\n")[0])
 
@@ -109,8 +112,11 @@ def render_fluidsynth(record, spec, workdir):
     with tempfile.TemporaryDirectory(dir=workdir) as tmp:
         mid, wav = Path(tmp)/"x.mid", Path(tmp)/"x.wav"
         midi.write(str(mid))
-        subprocess.run(["fluidsynth", "-ni", "-q", "-g", "0.6", "-r", str(SR), "-F", str(wav), "-T", "wav",
-                        str(SOUNDFONTS[spec["soundfont"]]), str(mid)], check=True, capture_output=True)
+        # Single-threaded: by default FluidSynth's OpenMP starts one thread per core (49 here), which oversubscribes
+        # a shared server when many renders run in parallel. Output samples are identical; rendering is ~2x faster.
+        subprocess.run(["fluidsynth", "-ni", "-q", "-o", "synth.cpu-cores=1", "-g", "0.6", "-r", str(SR), "-F", str(wav),
+                        "-T", "wav", str(SOUNDFONTS[spec["soundfont"]]), str(mid)], check=True, capture_output=True,
+                       env={**os.environ, "OMP_NUM_THREADS": "1"})
         x, sr = sf.read(wav, dtype="float32", always_2d=True)
     if sr != SR:
         raise RuntimeError(f"fluidsynth wrote {sr} Hz")
