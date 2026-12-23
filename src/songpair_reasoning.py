@@ -46,7 +46,14 @@ def fact_catalog(payload):
                 f"두 곡 전체의 {name} 정렬 점수는 무관한 곡 쌍에서도 흔히 나오는 범위입니다.", v, 3 if f == "melody" else 2)
     for e in payload["passages"]:
         eid = e["evidence_id"]
-        if e["windows_above_unrelated_q95"] >= .5:
+        if "run_net_p" in e:  # trimmed passage (v2 build): strength against unrelated pairs' densest runs
+            if e["run_net_p"] <= ALPHA:
+                add(eid, "melody", "supports", "aligned_melody_passage",
+                    "이 구간에서는 기준을 넘는 가락 창이 몰려 이어지며, 무관한 곡 쌍에서는 이만큼 길게 이어지는 경우가 드뭅니다.", e, 3)
+            else:
+                add(eid, "melody", "limits", "weak_passage_alignment",
+                    "이 구간의 가락 대응은 무관한 곡 쌍에서도 흔히 나오는 길이입니다.", e, 2)
+        elif e["windows_above_unrelated_q95"] >= .5:
             add(eid, "melody", "supports", "aligned_melody_passage",
                 "이 구간에서는 가락 창이 시간 순서대로 이어지며 무관한 곡의 기준보다 비슷합니다.", e, 3)
         else:
@@ -84,6 +91,8 @@ def fact_catalog(payload):
 
 
 def response_schema(payload, max_claims=10):
+    if payload.get("protocol") == V2:
+        return response_schema_v2(payload)
     facts = fact_catalog(payload)
     ids = list(dict.fromkeys(i for f in facts for i in f["evidence_ids"]))
     factors = list(dict.fromkeys(f["factor"] for f in facts))
@@ -116,6 +125,8 @@ def response_schema(payload, max_claims=10):
 
 def validate_response(value, payload):
     """Automatic contract checks; musical adequacy and faithfulness of prose need human review."""
+    if payload.get("protocol") == V2:
+        return validate_response_v2(value, payload)
     errors = []
 
     def error(code, detail=None):
@@ -188,6 +199,8 @@ knowledge는 근거를 해석하는 규칙과 법리의 참고로만 쓰세요. 
 
 
 def messages(payload):
+    if payload.get("protocol") == V2:
+        return messages_v2(payload)
     system = """두 곡의 유사성 근거를 검토해 추가 검토가 필요한 정도를 판단하세요. 입력은 자동 분석의 측정값이며 정답이 아닙니다.
 - pair: 두 곡 전체를 가락·화성·반주별로 정렬한 점수와, 무관한 곡 쌍 기준의 p값입니다. p가 작을수록 무관한 곡에서 드문 정렬입니다.
 - passages: 가락 정렬 경로로 찾은 대응 구간입니다. 양쪽 시각, 추정 반음 이동, 기준을 넘은 창의 비율, 원곡 안 반복, 음정 연쇄 희소성이 있습니다.
@@ -209,6 +222,8 @@ explanation에는 어느 구간이 어떻게 대응하는지, 무엇이 반대 �
 
 def draft_response(payload):
     """Deterministic rule draft (baseline / fallback), not a human label."""
+    if payload.get("protocol") == V2:
+        return draft_response_v2(payload)
     facts = fact_catalog(payload)
     chosen = sorted(facts, key=lambda f: -f["review_priority"])[:9]
     if not any(f["evidence_ids"] == ["G005"] for f in chosen):
@@ -222,4 +237,212 @@ def draft_response(payload):
     verdict = "high_similarity" if mel and other else "review" if mel else "low_similarity"
     return dict(claims=claims, reasoning=dict(primary_claim_ids=sup, counter_claim_ids=[], limitation_claim_ids=lim,
                 conclusion_scope="local_passages" if mel else "undetermined", weighing="규칙 초안입니다."),
+                verdict=verdict, explanation="규칙 초안입니다. 사람 검토가 필요합니다.")
+
+
+# ---------------------------------------------------------------------------------------------------------
+# songpair_reasoning_v2: Qwen picks fact ids and writes sentences only.
+#
+# v1 let the model fill evidence_ids / factor / role / predicate and cite claims by role; most failures were
+# role mismatches (a limitation cited as primary support). In v2 each fact has an id (M01...), and the
+# schema offers only supporting facts in ``primary`` and only limiting/insufficient facts in ``counter``, so
+# the binding cannot be wrong. Grade definitions are spelled out; numbers in prose must exist in the input.
+# The scope fact (G005) is attached automatically when the response is expanded.
+# ---------------------------------------------------------------------------------------------------------
+V2 = "songpair_reasoning_v2"
+MUSIC_FACTORS = ("melody", "harmony", "accompaniment_bass", "salience", "rarity")
+NUMBER_RE = re.compile(r"(?<![A-Za-z0-9#.])\d+(?:\.\d+)?")
+FREE_INTEGERS = 12  # small counts ("3개 구간") need no source value
+WORD_FIX = {"말뭉치": "비교 곡 모음"}  # v1 outputs garbled this word
+
+
+def facts_v2(payload):
+    out = []
+    for n, f in enumerate(fact_catalog(payload), 1):
+        g = {k: v for k, v in f.items() if k != "review_priority"}
+        for old, new in WORD_FIX.items():
+            g["statement"] = g["statement"].replace(old, new)
+        out.append(dict(fact_id=f"M{n:02}", **g))
+    return out
+
+
+def _role_ids(facts):
+    sup = [f["fact_id"] for f in facts if f["role"] == "supports"]
+    lim = [f["fact_id"] for f in facts if f["role"] != "supports" and f["evidence_ids"] != ["G005"]]
+    return sup, lim
+
+
+def response_schema_v2(payload):
+    facts = facts_v2(payload)
+    sup, lim = _role_ids(facts)
+
+    def picks(ids, most):
+        item = dict(type="object", properties=dict(fact_id=dict(type="string", enum=ids or ["unused"]),
+                                                   statement=dict(type="string", minLength=1, maxLength=240)),
+                    required=["fact_id", "statement"], additionalProperties=False)
+        return dict(type="array", items=item, maxItems=min(most, len(ids)))
+    reasoning = dict(type="object", properties=dict(conclusion_scope=dict(type="string", enum=list(SCOPES)),
+                                                    weighing=dict(type="string", minLength=1, maxLength=650)),
+                     required=["conclusion_scope", "weighing"], additionalProperties=False)
+    kids = knowledge_ids(payload)
+    if kids is not None:
+        reasoning["properties"]["knowledge_ids"] = dict(type="array", items=dict(type="string", enum=kids or ["unused"]),
+                                                        maxItems=len(kids))
+        reasoning["required"].append("knowledge_ids")
+    return dict(type="object", properties=dict(primary=picks(sup, 4), counter=picks(lim, 5), reasoning=reasoning,
+                                               verdict=dict(type="string", enum=list(VERDICTS)),
+                                               explanation=dict(type="string", minLength=1, maxLength=1400)),
+                required=["primary", "counter", "reasoning", "verdict", "explanation"], additionalProperties=False)
+
+
+def _input_numbers(obj, out=None):
+    out = [] if out is None else out
+    if isinstance(obj, bool):
+        return out
+    if isinstance(obj, (int, float)):
+        out.append(float(obj))
+    elif isinstance(obj, str):
+        out += [float(x) for x in NUMBER_RE.findall(obj)]
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _input_numbers(v, out)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            _input_numbers(v, out)
+    return out
+
+
+def unsupported_numbers(text, payload):
+    """Numbers in prose that match no input value (as written, rounded, or as a percentage of a 0-1 value)."""
+    values = _input_numbers({k: v for k, v in payload.items() if k not in ("rag_meta", "evaluation_only")})
+    bad = []
+    for tok in NUMBER_RE.findall(text):
+        x = float(tok)
+        if "." not in tok and x <= FREE_INTEGERS:
+            continue
+        tol = .5 * 10 ** -(len(tok.split(".")[1]) if "." in tok else 0) + 1e-9
+        if not any(abs(x - v) <= tol or (0 <= v <= 1 and abs(x - 100 * v) <= tol) for v in values):
+            bad.append(tok)
+    return bad
+
+
+def validate_response_v2(value, payload):
+    errors = []
+
+    def error(code, detail=None):
+        errors.append(dict(code=code, detail=detail))
+    keys = {"primary", "counter", "reasoning", "verdict", "explanation"}
+    if not isinstance(value, dict) or set(value) != keys:
+        return dict(valid=False, automatic_errors=[dict(code="response_fields")], claims=[], human_review_required=True)
+    facts = {f["fact_id"]: f for f in facts_v2(payload)}
+    sup, lim = _role_ids(facts.values())
+    seen = []
+    for field, allowed in (("primary", set(sup)), ("counter", set(lim))):
+        for x in value[field] if isinstance(value[field], list) else []:
+            if not isinstance(x, dict) or set(x) != {"fact_id", "statement"}:
+                error("pick_fields", field)
+                continue
+            if x["fact_id"] not in facts:
+                error("unknown_fact", x["fact_id"])
+            elif x["fact_id"] not in allowed:
+                error("fact_role_mismatch", f"{field}:{x['fact_id']}")
+            elif x["fact_id"] in seen:
+                error("duplicate_fact", x["fact_id"])
+            seen.append(x["fact_id"])
+    r = value["reasoning"] if isinstance(value["reasoning"], dict) else {}
+    primary = [facts[x["fact_id"]] for x in value["primary"] if isinstance(x, dict) and x.get("fact_id") in sup]
+    melody = any(f["factor"] == "melody" for f in primary)
+    other = {f["factor"] for f in primary if f["factor"] in MUSIC_FACTORS} - {"melody"}
+    v = value["verdict"]
+    if v == "high_similarity" and not (melody and other):
+        error("high_verdict_needs_melody_and_another_factor")
+    if v in ("low_similarity", "insufficient_evidence") and melody:
+        error(f"{v}_conflicts_with_primary_melody_support")
+    if v == "review" and not melody:
+        error("review_needs_primary_melody_support")
+    prose = " ".join([str(r.get("weighing", "")), str(value["explanation"])] +
+                     [str(x.get("statement", "")) for f in ("primary", "counter") for x in value[f] if isinstance(x, dict)])
+    for tok in dict.fromkeys(unsupported_numbers(prose, payload)):
+        error("number_not_in_input", tok)
+    kids = knowledge_ids(payload)
+    cited = list(r.get("knowledge_ids", []) or []) + CHUNK_ID_RE.findall(prose)
+    if kids is None:
+        if "knowledge_ids" in r or cited:
+            error("knowledge_citation_without_retrieval", sorted(set(map(str, cited))))
+    else:
+        if not isinstance(r.get("knowledge_ids"), list):
+            error("knowledge_ids_missing")
+        cards = {k.split("#")[0] for k in kids}
+        for k in dict.fromkeys(map(str, cited)):
+            if k not in kids and not ("#" not in k and k in cards):
+                error("unknown_knowledge_citation", k)
+    out = dict(valid=not errors, automatic_errors=errors, claims=seen, human_review_required=True,
+               semantic_accuracy="not_measured_by_automatic_validation")
+    if kids is not None:
+        out["knowledge_cited"] = [k for k in dict.fromkeys(map(str, cited)) if k in kids]
+    return out
+
+
+def expand_v2(value, payload):
+    """v2 response -> v1-shaped claims/reasoning (for reports); the scope fact G005 is always attached."""
+    facts = {f["fact_id"]: f for f in facts_v2(payload)}
+    claims, prim, counter, limits = [], [], [], []
+    picks = [("p", x) for x in value.get("primary", [])] + [("c", x) for x in value.get("counter", [])]
+    scope = next(f for f in facts.values() if f["evidence_ids"] == ["G005"])
+    picks.append(("c", dict(fact_id=scope["fact_id"], statement=scope["statement"])))
+    for kind, x in picks:
+        f = facts.get(x.get("fact_id"))
+        if f is None:
+            continue
+        cid = f"C{len(claims)+1:03}"
+        claims.append(dict(claim_id=cid, fact_id=f["fact_id"], statement=x["statement"],
+                           **{k: f[k] for k in ("evidence_ids", "factor", "role", "predicate")}))
+        (prim if kind == "p" else counter if f["factor"] in MUSIC_FACTORS else limits).append(cid)
+    reasoning = dict(value.get("reasoning", {}), primary_claim_ids=prim, counter_claim_ids=counter, limitation_claim_ids=limits)
+    return dict(claims=claims, reasoning=reasoning, verdict=value.get("verdict"), explanation=value.get("explanation"))
+
+
+KNOWLEDGE_RULES_V2 = """
+- knowledge: 판례·실무 지침·음악학 개념 카드에서 검색한 참고 자료입니다. 모두 사람 검수 전이며 이 두 곡에 대한 자료가 아닙니다.
+knowledge는 근거를 해석하는 규칙과 법리의 참고로만 쓰세요. pair·passages의 측정값과 facts의 역할을 바꾸거나 새 음악 근거로 쓰지 마세요.
+참고한 자료는 reasoning.knowledge_ids에 chunk_id로 적으세요. primary·counter의 fact_id에는 knowledge를 넣을 수 없습니다. 입력에 없는 chunk_id는 쓰지 마세요."""
+
+SYSTEM_V2 = """두 곡의 유사성 근거를 검토해 추가 검토가 필요한 정도를 판단하세요. 입력은 자동 분석의 측정값이며 정답이 아닙니다.
+- pair: 두 곡 전체를 가락·화성·반주별로 정렬한 점수와, 무관한 곡 쌍 기준의 p값입니다. p가 작을수록 무관한 곡에서 드문 정렬입니다.
+- passages: 가락 정렬 경로로 찾은 대응 구간입니다. 양쪽 시각, 추정 반음 이동, 기준을 넘은 창의 비율, 원곡 안 반복, 음정 연쇄 희소성이 있습니다.
+- facts: 고를 수 있는 사실입니다. role이 supports인 사실은 primary에서만, limits나 insufficient인 사실은 counter에서만 fact_id로 고를 수 있습니다. 고른 사실마다 statement를 한 문장으로 쓰세요.
+등급은 다음 뜻으로만 쓰세요.
+- high_similarity: primary에 가락 지지 사실이 있고, 화성·반주 정렬, 원곡 안 반복, 드문 음정 연쇄 중 하나 이상의 지지 사실도 함께 있을 때.
+- review: primary에 가락 지지 사실이 있지만 high_similarity의 조건을 채우지 못할 때.
+- low_similarity: 가락 지지 사실이 없고 곡 전체 정렬이 무관한 곡 쌍 범위일 때.
+- insufficient_evidence: 가락 지지 사실이 없고, 다른 요소만 기준을 넘거나 측정이 불가능해 낮다고도 말할 수 없을 때.
+G001~G005의 신뢰도·범위 한계는 모든 사례에 똑같이 붙는 조건입니다. 그것만으로 등급을 낮추지 말고 counter에서 결론의 범위를 밝히는 데 쓰세요.
+화성·반주가 무관한 곡 범위라는 사실은 가락 대응을 부정하지 않으며, 가락만 대응할 수 있음을 뜻합니다.
+표절 여부는 판단하지 마세요. 숫자를 쓸 때는 입력에 있는 값만 그대로 쓰세요.
+explanation에는 어느 구간이 어떻게 대응하는지, 무엇이 반대 근거인지, 결론을 어디까지 말할 수 있는지를 자연스러운 한국어 문단으로 쓰세요."""
+
+
+def messages_v2(payload):
+    system = SYSTEM_V2
+    content = dict(songs=payload["songs"], pair=payload["pair"], passages=payload["passages"], facts=facts_v2(payload))
+    if knowledge_ids(payload) is not None:
+        system += KNOWLEDGE_RULES_V2
+        content["knowledge"] = [{k: x[k] for k in ("chunk_id", "kind", "section", "review_status", "text")}
+                                for x in payload["knowledge"]]
+    return [{"role": "system", "content": [{"type": "text", "text": system}]},
+            {"role": "user", "content": [{"type": "text", "text": json.dumps(content, ensure_ascii=False, separators=(",", ":"))}]}]
+
+
+def draft_response_v2(payload):
+    """Deterministic rule draft for v2 (baseline / fallback), not a human label."""
+    facts = facts_v2(payload)
+    sup, lim = _role_ids(facts)
+    by = {f["fact_id"]: f for f in facts}
+    prim = sorted(sup, key=lambda i: -fact_catalog(payload)[int(i[1:])-1]["review_priority"])[:4]
+    mel = any(by[i]["factor"] == "melody" for i in prim)
+    other = {by[i]["factor"] for i in prim} - {"melody"}
+    verdict = "high_similarity" if mel and other else "review" if mel else "low_similarity"
+    return dict(primary=[dict(fact_id=i, statement=by[i]["statement"]) for i in prim],
+                counter=[dict(fact_id=i, statement=by[i]["statement"]) for i in lim[:5]],
+                reasoning=dict(conclusion_scope="local_passages" if mel else "undetermined", weighing="규칙 초안입니다."),
                 verdict=verdict, explanation="규칙 초안입니다. 사람 검토가 필요합니다.")

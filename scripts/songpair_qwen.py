@@ -23,15 +23,52 @@ import numpy as np
 FPS, WIN, MAX_PASSAGES, BAND = 20, 10., 3, 3
 
 
+def smith_waterman(*a, **k):
+    from songpair_eval import smith_waterman as sw
+    return sw(*a, **k)
+
+
 def signed(k):
     t = int(-k) % 12
     return t-12 if t > 6 else t
 
 
+def densest_run(above):
+    """Contiguous run maximising (#above - #below) threshold windows; ``None`` when no window is above."""
+    return densest_run_net(above)[0]
+
+
+def densest_run_net(above):
+    """(span, net) of the run maximising #above - #below; net 0 and span None when nothing is above."""
+    best, cur, cur_start = 0, 0, 0
+    span = None
+    for n, a in enumerate(above):
+        if cur <= 0:
+            cur, cur_start = 0, n
+        cur += 1 if a else -1
+        if cur > best:
+            best, span = cur, (cur_start, n+1)
+    return span, best
+
+
+def passage_paths(mel, shift, raw, q95):
+    """Up to MAX_PASSAGES Smith-Waterman paths with their densest above-threshold run and its net count."""
+    work, out = mel.copy(), []
+    for _ in range(MAX_PASSAGES):
+        score, path = smith_waterman(work, shift)
+        if score <= 0 or len(path) < 3:
+            break
+        span, net = densest_run_net([raw[i, j] >= q95 for i, j in path])
+        out.append(dict(score=score, path=path, span=span, net=net))
+        for i, j in path:
+            work[max(0, i-BAND):i+BAND+1, max(0, j-BAND):j+BAND+1] = -10.
+    return out
+
+
 def build(args):
     import torch
     from factor_songpair import FactorScorer
-    from songpair_eval import Songs, normalise, route_matrix, smith_waterman
+    from songpair_eval import Songs, normalise, route_matrix
     from src.key_elements import NgramCorpus, salience, track_to_notes
     from src.melody_encoder import EquivariantMelodyEncoder
     from src.model import FactorModel
@@ -102,6 +139,29 @@ def build(args):
     held = np.sort(held)
     print(f"rarity corpus {corpus.documents} songs; held-out windows {len(held)}", flush=True)
     track = lambda s: f"results/full/smp/pitch_tracks/crepe/{s.removeprefix('smp_')}_vocals.npz"
+    # Null of the densest-run net count: max over the passages of each unrelated FMA pair (same 300 pairs as
+    # the factor null), so a passage is "strong" only if its run beats what unrelated songs reach anywhere.
+    run_null_path = Path(args.null_cache).with_name("passage_run_null.json")
+    if run_null_path.exists():
+        run_null = json.loads(run_null_path.read_text())
+    else:
+        rng0 = np.random.default_rng(0)
+        artists = {s_["id"]: s_.get("artist") for s_ in json.loads(Path("results/full/songpair/songs.json").read_text())}
+        fma = sorted(x for x in have if x.startswith("fma_"))
+        null_all = [(x, y) for i, x in enumerate(fma) for y in fma[i+1:] if artists.get(x) != artists.get(y)]
+        idx = rng0.choice(len(null_all), size=min(300, len(null_all)), replace=False)
+        run_null = []
+        for n_, i in enumerate(idx, 1):
+            x, y = null_all[i]
+            m_, sh_ = scorer.matrices(x, y)["melody"]
+            r_, _, _ = route_matrix(songs.get(x), songs.get(y), 10.)
+            run_null.append(max([f_["net"] for f_ in passage_paths(m_, sh_, r_, q95)] or [0]))
+            if n_ % 50 == 0:
+                print(f"passage run null {n_}/{len(idx)}", flush=True)
+        run_null_path.write_text(json.dumps(run_null)+"\n")
+    run_p = lambda net: float((1+sum(v >= net for v in run_null))/(1+len(run_null)))
+    reliability_run = dict(null="max densest-run net count over passages of the same 300 unrelated FMA pairs",
+                           q95=float(np.quantile(run_null, .95)))
     reliability = dict(
         validation=dict(source="SMP re-performed cases (docs/MELODY_EMBEDDING_20261202.md sections 12-14)",
                         song_pair_auc_melody=dict(all=.80, plagiarism=.74, remake=.92),
@@ -111,6 +171,7 @@ def build(args):
                        window_q95=round(q95, 3)),
         rarity_corpus=dict(songs=corpus.documents, source="CREPE transcriptions of FMA training-split vocals",
                            ngram="4 successive intervals", heldout_windows=int(len(held))),
+        passage_run=reliability_run,
         rhythm=dict(status="excluded", reason="rhythm head and vocal IOI rhythm did not separate matched passages on SMP"))
 
     def case(a, b):
@@ -119,15 +180,18 @@ def build(args):
         A, B = songs.get(a), songs.get(b)
         raw, _, _ = route_matrix(A, B, 10.)
         mel, shift = mats["melody"]
-        work = mel.copy()
         passages = []
         S_a = normalise(route_matrix(A, A, 10.)[0])
         with np.load(track(a)) as d:
             midi, conf = d["midi"], d["confidence"]
-        for k in range(MAX_PASSAGES):
-            score, path = smith_waterman(work, shift)
-            if score <= 0 or len(path) < 3:
-                break
+        for k, found in enumerate(passage_paths(mel, shift, raw, q95)):
+            score, full_path, path = found["score"], found["path"], found["path"]
+            trimmed = args.trim_passages and found["span"] and found["span"][1]-found["span"][0] >= 2
+            if trimmed:
+                # Long paths (e.g. 16-251 s) mostly below the threshold buried the matched part; keep the run
+                # where above-threshold windows concentrate. Its strength is then judged against the same
+                # statistic on unrelated pairs (run_net_p), because picking the densest run inflates the share.
+                path = path[found["span"][0]:found["span"][1]]
             ii, jj = [p[0] for p in path], [p[1] for p in path]
             ks = [int(shift[i, j]) for i, j in path]
             k_mode = max(set(ks), key=ks.count)
@@ -141,16 +205,18 @@ def build(args):
                 rar = dict(status="available", mean_surprise_bits=rar["mean_surprise_bits"],
                            heldout_percentile=round(100*float(np.searchsorted(held, rar["mean_surprise_bits"]))/max(1, len(held))),
                            unseen_share=rar["unseen_share"], ngrams=rar["ngrams"])
-            passages.append(dict(evidence_id=f"E00{k+1}", a=[round(a0, 1), round(a1, 1)], b=[round(b0, 1), round(b1, 1)],
-                                 aligned_windows=len(path), alignment_score=round(score, 2),
-                                 b_transposition_semitones=signed(k_mode), transposition_consistency=round(ks.count(k_mode)/len(ks), 2),
-                                 windows_above_unrelated_q95=round(float(np.mean([raw[i, j] >= q95 for i, j in path])), 2),
-                                 salience=dict(repetitions=sal["repetitions"], song_share=sal["song_share"]),
-                                 rarity=rar))
-            for i, j in path:
-                work[max(0, i-BAND):i+BAND+1, max(0, j-BAND):j+BAND+1] = -10.
+            passage = dict(evidence_id=f"E00{k+1}", a=[round(a0, 1), round(a1, 1)], b=[round(b0, 1), round(b1, 1)],
+                           aligned_windows=len(path), path_windows=len(full_path), alignment_score=round(score, 2),
+                           b_transposition_semitones=signed(k_mode), transposition_consistency=round(ks.count(k_mode)/len(ks), 2),
+                           windows_above_unrelated_q95=round(float(np.mean([raw[i, j] >= q95 for i, j in path])), 2),
+                           salience=dict(repetitions=sal["repetitions"], song_share=sal["song_share"]),
+                           rarity=rar)
+            if args.trim_passages:
+                passage["run_net_windows"] = int(found["net"])
+                passage["run_net_p"] = round(run_p(found["net"]), 3)
+            passages.append(passage)
         pair = {f: dict(alignment_per_window=round(v["sw_norm"], 3), p=round(pvalue(f, v["sw_norm"]), 3)) for f, v in sc.items()}
-        return dict(protocol="songpair_reasoning_v1", language_mode="ko_ko",
+        return dict(protocol=args.protocol, language_mode="ko_ko",
                     songs=dict(a=dict(title=titles.get(a, a), seconds=round(float(A["starts"][-1]+WIN))),
                                b=dict(title=titles.get(b, b), seconds=round(float(B["starts"][-1]+WIN)))),
                     pair=pair, passages=passages, reliability=reliability)
@@ -221,7 +287,7 @@ def run(args):
 
 
 def report(args):
-    from src.songpair_reasoning import draft_response, validate_response
+    from src.songpair_reasoning import V2, draft_response, expand_v2
     cases = {c["case_id"]: c for c in json.loads(Path(args.cases).read_text())}
     results = []
     for f in sorted(Path(args.out_dir).glob("progress_*.jsonl")):
@@ -230,6 +296,8 @@ def report(args):
     for r in results:
         c = cases[r["case_id"]]
         resp = r["result"] or (r["attempts"][-1]["response"] if r["attempts"] else None)
+        if resp and c["payload"].get("protocol") == V2:
+            resp = expand_v2(resp, c["payload"])
         passages = {p["evidence_id"]: p for p in c["payload"]["passages"]}
 
         def hits(p):
@@ -311,6 +379,10 @@ def main():
     p.add_argument("--model-key", default="qwen4b")
     p.add_argument("--qwen-python", default=".venv-qwen/bin/python")
     p.add_argument("--gpus", default="0")
+    p.add_argument("--protocol", default="songpair_reasoning_v2", choices=["songpair_reasoning_v1", "songpair_reasoning_v2"],
+                   help="build: protocol written into payloads (v1 = before the response-format fix)")
+    p.add_argument("--no-trim-passages", dest="trim_passages", action="store_false",
+                   help="build: keep whole alignment paths as passages (v1 behaviour)")
     p.add_argument("--rag", default="off", choices=["off", "strict", "pair", "none"],
                    help="knowledge retrieval: off (baseline) or a leakage policy; SMP evaluation requires strict")
     p.add_argument("--rag-k", type=int, default=3)
