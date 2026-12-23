@@ -65,6 +65,29 @@ def passage_paths(mel, shift, raw, q95):
     return out
 
 
+def mismatch_draw(pairs, count, seed):
+    """[(key of A, key of B)] of re-paired songs. The first ten equal the 2026-12-21 draw, so earlier runs stay
+    comparable; further ones use each remaining pair's A once and never join two annotated partners."""
+    rng = np.random.default_rng(seed)
+    keys = sorted(pairs)
+    related = {frozenset((q["a"], q["b"])) for q in pairs.values()}
+    out = []
+    for key in rng.choice(keys, size=min(10, count), replace=False):
+        out.append((int(key), int(rng.choice([k for k in keys if k != key]))))
+    rest = [k for k in keys if k not in {a for a, _ in out}]
+    for key in rng.permutation(rest)[:max(0, count-len(out))]:
+        a = pairs[int(key)]["a"]
+        options = [k for k in keys if k != key and pairs[k]["b"] != a and frozenset((a, pairs[k]["b"])) not in related]
+        out.append((int(key), int(rng.choice(options))))
+    return out
+
+
+def mask_titles(payload):
+    """The model must judge the measurements, not a dispute it remembers from the title."""
+    songs = {k: {**v, "title": f"곡 {k.upper()}"} for k, v in payload["songs"].items()}
+    return {**payload, "songs": songs}
+
+
 def build(args):
     import torch
     from factor_songpair import FactorScorer
@@ -221,7 +244,6 @@ def build(args):
                                b=dict(title=titles.get(b, b), seconds=round(float(B["starts"][-1]+WIN)))),
                     pair=pair, passages=passages, reliability=reliability)
 
-    rng = np.random.default_rng(args.seed)
     keys = sorted(pairs)
     cases = []
     for key in keys:
@@ -229,12 +251,15 @@ def build(args):
         cases.append(dict(case_id=f"pair{key:02d}", kind="annotated_pair", relation=q["relation"], a=q["a"], b=q["b"],
                           payload=case(q["a"], q["b"]), evaluation_only=dict(annotations=q["ann"])))
         print(f"built pair {key}", flush=True)
-    for n, key in enumerate(rng.choice(keys, size=args.negatives, replace=False)):
-        other = int(rng.choice([k for k in keys if k != key]))
-        q, o = pairs[int(key)], pairs[other]
+    for n, (key, other) in enumerate(mismatch_draw(pairs, args.negatives, args.seed)):
+        q, o = pairs[key], pairs[other]
         cases.append(dict(case_id=f"mismatch{n:02d}", kind="mismatched_pair", relation=None, a=q["a"], b=o["b"],
                           payload=case(q["a"], o["b"]), evaluation_only=dict(annotations=[], note=f"A of pair {key}, B of pair {other}")))
         print(f"built mismatch {n}", flush=True)
+    for c in cases:  # real titles stay available to people, outside the payload
+        c["evaluation_only"]["titles"] = [c["payload"]["songs"][k]["title"] for k in ("a", "b")]
+        if args.mask_titles:
+            c["payload"] = mask_titles(c["payload"])
     Path(args.cases).write_text(json.dumps(cases, ensure_ascii=False, indent=1, default=float)+"\n")
     print(f"wrote {len(cases)} cases to {args.cases}")
 
@@ -261,21 +286,38 @@ def attach_knowledge(cases, mode, k=3, reviewed_only=False, allow_nonstrict_eval
     return out
 
 
+def read_progress(out):
+    rows = {}
+    for f in sorted(Path(out).glob("progress_*.jsonl")):
+        for line in f.read_text().splitlines():
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:  # line cut off when a worker was stopped
+                continue
+            rows[row["case_id"]] = row
+    return list(rows.values())
+
+
 def run(args):
     cases = json.loads(Path(args.cases).read_text())
     cases = attach_knowledge(cases, args.rag, args.rag_k, args.rag_reviewed_only, args.allow_nonstrict_eval)
     gpus = args.gpus.split(",")
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    done = {r["case_id"] for r in read_progress(out)}  # an interrupted run continues where it stopped
     (out/"rag_manifest.json").write_text(json.dumps(dict(
         mode=args.rag, k=args.rag_k, reviewed_only=args.rag_reviewed_only,
         cases={c["case_id"]: c["payload"].get("rag_meta") for c in cases}), ensure_ascii=False, indent=1)+"\n")
     cfg = dict(model_key=args.model_key, decoding=dict(json_constraints=True, prose_filter="korean", forbid_numeric_prose=False,
                                                        repetition_penalty=1.05, no_repeat_ngram=0, max_new_tokens=2304,
                                                        max_claims=10, max_retries=1))
+    todo = [c for c in cases if c["case_id"] not in done]
+    print(f"{len(done)} done, {len(todo)} to run", flush=True)
     procs = []
     for k, g in enumerate(gpus):
-        part = [c for i, c in enumerate(cases) if i % len(gpus) == k]
+        part = [c for i, c in enumerate(todo) if i % len(gpus) == k]
+        if not part:
+            continue
         req = dict(device="cuda" if g else "cpu", config=cfg, progress_file=str(out/f"progress_{k}.jsonl"),
                    requests=[dict(case_id=c["case_id"], payload=c["payload"]) for c in part])
         (out/f"request_{k}.json").write_text(json.dumps(req, ensure_ascii=False)+"\n")
@@ -283,15 +325,16 @@ def run(args):
                                       shell=True))
     for p in procs:
         p.wait()
-    print("exit codes", [p.returncode for p in procs])
+    codes = [p.returncode for p in procs]
+    print("exit codes", codes)
+    if any(codes):
+        raise SystemExit(f"a worker failed; see {out}/worker_*.log and run the same command again to continue")
 
 
 def report(args):
-    from src.songpair_reasoning import V2, draft_response, expand_v2
+    from src.songpair_reasoning import V2, draft_response, expand_v2, unsupported_numbers
     cases = {c["case_id"]: c for c in json.loads(Path(args.cases).read_text())}
-    results = []
-    for f in sorted(Path(args.out_dir).glob("progress_*.jsonl")):
-        results += [json.loads(line) for line in f.read_text().splitlines() if line.strip()]
+    results = read_progress(args.out_dir)
     rows = []
     for r in results:
         c = cases[r["case_id"]]
@@ -308,7 +351,14 @@ def report(args):
             byid = {x["claim_id"]: x for x in resp["claims"]}
             prim = [byid[i] for i in resp["reasoning"]["primary_claim_ids"] if i in byid]
             cited = sorted({e for x in prim for e in x["evidence_ids"] if e.startswith("E")})
-        rows.append(dict(case_id=r["case_id"], kind=c["kind"], relation=c["relation"], success=r["success"],
+        # Checks that mean the same thing for v1 and v2 (the automatic contracts differ, so ``success`` does not).
+        claims = {x["claim_id"]: x for x in resp["claims"]} if resp else {}
+        primary = [claims[i] for i in resp["reasoning"]["primary_claim_ids"] if i in claims] if resp else []
+        prose = " ".join([resp["reasoning"]["weighing"], resp["explanation"]]+[x["statement"] for x in claims.values()]) if resp else ""
+        common = dict(numbers_not_in_input=unsupported_numbers(prose, c["payload"]) if resp else None,
+                      limit_cited_as_primary=any(x["role"] != "supports" for x in primary) if resp else None,
+                      attempts=len(r["attempts"]), first_attempt_valid=bool(r["attempts"] and r["attempts"][0]["validation"]["valid"]))
+        rows.append(dict(common, case_id=r["case_id"], kind=c["kind"], relation=c["relation"], success=r["success"],
                          errors=[e["code"] for e in r["validation"]["automatic_errors"]],
                          verdict=resp["verdict"] if resp else None, rule_verdict=draft_response(c["payload"])["verdict"],
                          passages_hitting_annotation=[k for k, p in passages.items() if hits(p)],
@@ -319,7 +369,13 @@ def report(args):
                          knowledge_retrieved=[h["chunk_id"] for h in (r["metadata"].get("rag") or {}).get("retrieved", [])],
                          knowledge_cited=kcited))
     def tab(sel):
-        out = dict(n=len(sel), valid=sum(r["success"] for r in sel))
+        out = dict(n=len(sel), valid=sum(r["success"] for r in sel),
+                   first_attempt_valid=sum(r["first_attempt_valid"] for r in sel),
+                   answered=sum(r["verdict"] is not None for r in sel),
+                   with_number_not_in_input=sum(bool(r["numbers_not_in_input"]) for r in sel),
+                   with_limit_cited_as_primary=sum(bool(r["limit_cited_as_primary"]) for r in sel),
+                   verdict_equals_rule=sum(r["verdict"] == r["rule_verdict"] for r in sel),
+                   rule={v: sum(r["rule_verdict"] == v for r in sel) for v in ("high_similarity", "review", "low_similarity")})
         for v in ("high_similarity", "review", "low_similarity", "insufficient_evidence", None):
             out[str(v)] = sum(r["verdict"] == v for r in sel)
         return out
@@ -381,6 +437,7 @@ def main():
     p.add_argument("--gpus", default="0")
     p.add_argument("--protocol", default="songpair_reasoning_v2", choices=["songpair_reasoning_v1", "songpair_reasoning_v2"],
                    help="build: protocol written into payloads (v1 = before the response-format fix)")
+    p.add_argument("--mask-titles", action="store_true", help="build: show the model 곡 A / 곡 B instead of song titles")
     p.add_argument("--no-trim-passages", dest="trim_passages", action="store_false",
                    help="build: keep whole alignment paths as passages (v1 behaviour)")
     p.add_argument("--rag", default="off", choices=["off", "strict", "pair", "none"],
