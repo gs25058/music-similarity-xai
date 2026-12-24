@@ -12,7 +12,6 @@ import argparse
 import importlib.metadata
 import json
 import os
-import re
 import sys
 import time
 from pathlib import Path
@@ -20,8 +19,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from src.evidence import digest, file_digest  # noqa: E402
-from src.songpair_synthesis import ARMS, DEV_CASES, messages, response_schema, validate  # noqa: E402
-from synthesis_qwen import arm_payload, read_rows  # noqa: E402
+from src.songpair_synthesis import ARMS, DEV_CASES, feedback, messages, response_schema, validate  # noqa: E402
+from synthesis_qwen import arm_payload, read_rows, seed_of  # noqa: E402
 
 DECODING = dict(prose_filter="korean", repetition_penalty=1.05, max_new_tokens=2600, max_retries=1)  # as in synthesis_qwen.worker
 # PROSE_ALPHABET of qwen_decoding.py without the quote and the backslash, which cannot occur inside its strings either
@@ -80,8 +79,7 @@ def run_arm(llm, tok, cases, ids, arm, args, emit):
     jobs = []
     for cid in ids:
         payload = arm_payload(cases[cid]["payload"], arm)
-        jobs.append(dict(cid=cid, payload=payload, chat=messages(payload, relations), attempts=[],
-                         seed=20261224+int(re.sub(r"\D", "", cid))+(1000 if cid.startswith("mismatch") else 0)))
+        jobs.append(dict(cid=cid, payload=payload, chat=messages(payload, relations), attempts=[], seed=seed_of(cid, arm)))
     for attempt in range(DECODING["max_retries"]+1):
         if not jobs:
             return
@@ -108,18 +106,17 @@ def run_arm(llm, tok, cases, ids, arm, args, emit):
                 continue
             j["chat"] = j["chat"]+[
                 {"role": "assistant", "content": [{"type": "text", "text": raw}]},
-                {"role": "user", "content": [{"type": "text", "text": "자동 점검에서 나온 문제를 고쳐 전체를 다시 쓰세요: "
-                                              + json.dumps(validation["errors"], ensure_ascii=False)}]}]
+                {"role": "user", "content": [{"type": "text", "text": feedback(validation["errors"])}]}]
             again.append(j)
         jobs = again
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--arms", default="think,direct,flip,nocontext")
-    p.add_argument("--out", type=Path, default=Path("results/synthesis_20261224"))
+    p.add_argument("--arms", default="think,direct,flip,nocontext,think2,think3")
+    p.add_argument("--out", type=Path, default=Path("results/synthesis_20261224b"))
     p.add_argument("--dev-only", action="store_true")
-    p.add_argument("--think-tokens", type=int, default=2500)
+    p.add_argument("--think-tokens", type=int, default=12000)
     p.add_argument("--model-key", default="qwen4b")
     p.add_argument("--batch", type=int, default=128, help="cases decoded together")
     args = p.parse_args()
@@ -150,7 +147,7 @@ def main():
     from vllm import LLM
     parallel_grammar()
     started = time.perf_counter()
-    llm = LLM(model=spec["local_dir"], dtype="bfloat16", max_model_len=16384, max_num_seqs=max(args.batch, 129), gpu_memory_utilization=.85,
+    llm = LLM(model=spec["local_dir"], dtype="bfloat16", max_model_len=20480, max_num_seqs=max(args.batch, 129), gpu_memory_utilization=.85,
               generation_config="vllm", limit_mm_per_prompt=dict(image=0, video=0), seed=0,
               structured_outputs_config=dict(backend="guidance", disable_any_whitespace=True))
     tok = llm.get_tokenizer()

@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # songpair_synthesis_v3 (docs/SYNTHESIS_QWEN_20261224.md). Run from the repository root on the GPU server.
-#   GPUS=0,1 bash scripts/synthesis_run.sh smoke    context for all cases, then the four trial cases, then pack
-#   GPUS=0,1 bash scripts/synthesis_run.sh all      think, direct, flip, nocontext, packing after each
-#   (single stages: context | think | direct | flip | nocontext | report | pack)
+#   GPUS=0,1 bash scripts/synthesis_run.sh smoke    context for all cases, then the four trial cases (think with three seeds, direct), then pack
+#   GPUS=0,1 bash scripts/synthesis_run.sh all      think, direct, flip, nocontext, think2, think3, then report and pack
+#   (single stages: context | think | think2 | think3 | direct | flip | nocontext | report | pack)
 # A stopped stage continues when it is started again.
 # RUNNER=vllm (default) decodes all cases of an arm together on the first GPU of GPUS (scripts/synthesis_vllm.py, .venv-vllm).
 # RUNNER=transformers is the original one-case-at-a-time runner over all GPUS. Do not mix them inside one arm.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-OUT=results/synthesis_20261224
+OUT=results/synthesis_20261224b  # second prompt; synthesis_20261224 holds the first trial
 PY=${PY:-.venv/bin/python}
 QPY=${QPY:-.venv-qwen/bin/python}
 VPY=${VPY:-.venv-vllm/bin/python}
 RUNNER=${RUNNER:-vllm}
-THINK_TOKENS=${THINK_TOKENS:-2500}
+THINK_TOKENS=${THINK_TOKENS:-12000}
 mkdir -p "$OUT"
 
 check_gpus() {
@@ -50,13 +50,13 @@ pack() { tar czf "$OUT.tar.gz" "$OUT"; ls -lh "$PWD/$OUT.tar.gz"; }
 case "${1:-}" in
   context) context ;;
   smoke)
-    [ "$RUNNER" = vllm ] && arm think,direct --dev-only  # one model load; the loop below then finds nothing to run
-    for a in think direct; do [ "$RUNNER" = vllm ] || arm "$a" --dev-only; $PY scripts/synthesis_qwen.py show --arm "$a" --out "$OUT" --dev-only; done
+    [ "$RUNNER" = vllm ] && arm think,think2,think3,direct --dev-only  # one model load; the loop below then finds nothing to run
+    for a in think think2 think3 direct; do [ "$RUNNER" = vllm ] || arm "$a" --dev-only; $PY scripts/synthesis_qwen.py show --arm "$a" --out "$OUT" --dev-only; done
     pack ;;
-  think|direct|flip|nocontext) arm "$1" ;;
+  think|think2|think3|direct|flip|nocontext) arm "$1" ;;
   all)
-    [ "$RUNNER" = vllm ] && { arm think,direct,flip,nocontext; report; pack; exit; }
-    for a in think direct flip nocontext; do bash "$0" "$a"; bash "$0" report; bash "$0" pack; done ;;
+    [ "$RUNNER" = vllm ] && { arm think,direct,flip,nocontext,think2,think3; report; pack; exit; }
+    for a in think direct flip nocontext think2 think3; do bash "$0" "$a"; bash "$0" report; bash "$0" pack; done ;;
   report) report ;;
   pack) pack ;;
   *) sed -n 2,9p "$0"; exit 1 ;;

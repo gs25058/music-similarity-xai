@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"scripts"))
 import synthesis_qwen as run  # noqa: E402
-from src.songpair_synthesis import (build_facts, counterparts, flip_transposition, messages, response_schema, restating_share,  # noqa: E402
+from src.songpair_synthesis import (FEEDBACK, build_facts, counterparts, false_same_shift, feedback, flip_transposition, messages, response_schema, restating_share,  # noqa: E402
                                     scale_like, shared_motif, transposition_agreement, unsupported_numbers, validate)
 
 
@@ -23,7 +23,7 @@ def passage(n, a, b, shift, motif=True):
 def payload(shifts=(-2, -2, -2)):
     spans = [([49., 71.], [63., 87.]), ([91., 107.], [22., 41.]), ([49., 67.], [130., 149.])]
     passages = [passage(n, a, b, s) for n, ((a, b), s) in enumerate(zip(spans, shifts), 1)]
-    null = dict(harmony=[.1, .6], accompaniment=[.2, .3], motif_excess=[0.]*30, transposition_count=[1]*18+[3]*2)
+    null = dict(harmony=[.1, .6], accompaniment=[.2, .3], motif_excess=[0.]*30, transposition_count=[1]*18+[3]*2, counterparts=[0]*10+[1]*10)
     return dict(protocol=run.PROTOCOL, songs=dict(a=dict(title="곡 A", seconds=244), b=dict(title="곡 B", seconds=246)),
                 pair=dict(melody=dict(p=.01), harmony=dict(p=.9), accompaniment_bass=dict(p=.9)), passages=passages,
                 context=run.context_of(passages, null))
@@ -34,7 +34,7 @@ def ids(p, kind):
 
 
 def response(p):
-    t, c, w = ids(p, "transposition_agreement")[0], ids(p, "counterparts")[0], ids(p, "whole_melody")[0]
+    t, c, w = ids(p, "transposition")[0], ids(p, "counterparts")[0], ids(p, "whole_melody")[0]
     return dict(findings=[dict(fact_ids=[t, w], knowledge_id="K1", inference="떨어진 구간들이 같은 폭으로 옮겨져 있어 조를 바꿔 부른 노래처럼 보인다."),
                           dict(fact_ids=[c, t], knowledge_id="K2", inference="한 가락이 상대 곡의 두 곳과 맞아 후렴끼리의 대응일 수 있다.")],
                 same_melody_facts=[t, w], chance_facts=ids(p, "whole_harmony"), verdict="review",
@@ -61,9 +61,9 @@ def test_facts_carry_no_role_and_the_arm_without_context_hides_relations():
     p = payload()
     full, bare = build_facts(p), build_facts(p, relations=False)
     text = json.dumps(messages(p), ensure_ascii=False)
-    assert "supports" not in text and "limits" not in text and "곡 B가 2반음 낮음" in text
-    assert {"transposition_agreement", "counterparts", "shared_notes", "same_place_harmony"} <= {f["kind"] for f in full}
-    assert not {"transposition_agreement", "counterparts", "shared_notes", "same_place_harmony"} & {f["kind"] for f in bare}
+    assert "supports" not in text and "limits" not in text and "구간 2(곡 B가 2반음 낮음)" in text
+    assert {"transposition", "counterparts", "shared_notes", "same_place"} <= {f["kind"] for f in full}
+    assert not {"transposition", "counterparts", "shared_notes", "same_place"} & {f["kind"] for f in bare}
     assert response_schema(p, False)["properties"]["findings"]["items"]["properties"]["fact_ids"]["items"]["enum"] == [f["id"] for f in bare]
 
 
@@ -73,9 +73,9 @@ def test_facts_survive_missing_tracks_and_few_passages():
         row.pop("motif")
     assert not ids(p, "shared_notes")
     one = {**p, "passages": p["passages"][:1]}
-    one["context"] = run.context_of(one["passages"], dict(harmony=[], accompaniment=[], motif_excess=[], transposition_count=[1]))
-    none = {**p, "passages": [], "context": run.context_of([], dict(harmony=[], accompaniment=[], motif_excess=[], transposition_count=[1]))}
-    assert not ids(one, "counterparts") and not ids(none, "transposition_agreement") and flip_transposition(one) is None
+    one["context"] = run.context_of(one["passages"], dict(harmony=[], accompaniment=[], motif_excess=[], transposition_count=[1], counterparts=[0]))
+    none = {**p, "passages": [], "context": run.context_of([], dict(harmony=[], accompaniment=[], motif_excess=[], transposition_count=[1], counterparts=[0]))}
+    assert not ids(one, "counterparts") and not ids(none, "transposition") and flip_transposition(one) is None
     assert response_schema(none)["properties"]["listen_first"]["properties"]["passage"]["enum"] == ["0"]
 
 
@@ -86,7 +86,7 @@ def test_reversal_changes_only_transposition_facts_and_stays_consistent():
         q = flip_transposition(p)
         assert p == before and transposition_agreement(q["passages"])[0] == count == q["context"]["transposition"]["count"]
         changed = {x["kind"] for x, y in zip(build_facts(p), build_facts(q), strict=True) if x != y}
-        assert changed <= {"passage_melody", "shared_notes", "transposition_agreement"}
+        assert changed <= {"counterparts", "shared_notes", "transposition"}
         assert all("옮겨진 폭과 같음" in f["statement"] for f in build_facts(q) if f["kind"] == "shared_notes")
         assert all(-6 <= x["b_transposition_semitones"] <= 6 for x in q["passages"])
 
@@ -100,7 +100,8 @@ def test_validation():
         return {e["code"] for e in validate({**good, **change}, p)["errors"]}
     a_only = ids(p, "song_a_part")
     assert "song_a_property_used_as_similarity" in codes(same_melody_facts=a_only)
-    assert "verdict_without_similarity_fact" in codes(same_melody_facts=a_only) & codes(same_melody_facts=[])
+    assert "verdict_without_unusual_likeness" in codes(same_melody_facts=a_only) & codes(same_melody_facts=[]) & codes(same_melody_facts=ids(p, "whole_harmony"), chance_facts=[])
+    assert codes(same_melody_facts=[], verdict="low_similarity") == set()
     assert "fact_on_both_sides" in codes(chance_facts=good["same_melody_facts"])
     assert "finding_joins_one_kind_of_fact" in codes(findings=[dict(fact_ids=ids(p, "passage_melody")[:2], knowledge_id="K6", inference="가")]*2)
     assert "number_not_in_input" in codes(explanation=good["explanation"]+" 곡 B의 777초도 듣는다.")
@@ -133,7 +134,7 @@ def test_report_and_sheet_on_stub_outputs(tmp_path, capsys):
         rows = [dict(case_id=c["case_id"], attempts=[dict(response=make(c), seconds=1., thought=None)]) for c in cases]
         (folder/"progress_0.jsonl").write_text("\n".join(json.dumps(r) for r in rows)+"\n{cut")
     write(args.v2_dir, lambda c: dict(verdict="low_similarity", explanation="E001 구간은 review 기준에 못 미친다. 가락 p 값이 크다."))
-    for arm in ("think", "direct", "nocontext"):
+    for arm in ("think", "think2", "think3", "direct", "nocontext"):
         write(tmp_path/arm, lambda c: response(c["payload"]))
     write(tmp_path/"flip", lambda c: dict(response(flip_transposition(c["payload"])), same_melody_facts=[]))
     run.report(args)
@@ -143,6 +144,7 @@ def test_report_and_sheet_on_stub_outputs(tmp_path, capsys):
     assert out["paired"]["v2 -> think"]["detection"] == dict(n=4, only_first=0, only_second=4, p=.125)
     assert out["reversed_transposition"]["agreeing_made_different"]["fact_moved_as_expected"] == 3
     assert out["reversed_transposition"]["different_made_agreeing"]["fact_moved_against"] == 3
+    assert out["repeated_thinking"]["same_verdict_in_all"] == 6 and out["arms"]["think"]["false_same_shift"] == dict(cases=3, of=3)
     run.sheet(args)
     text = (tmp_path/"preference_rating.csv").read_text(encoding="utf-8-sig")
     assert "E001" not in text and "v2" not in text and "구간 1 구간은 추가 검토 필요" in text and "pair08" not in text
@@ -153,3 +155,24 @@ def test_null_rates_and_sign_test():
     null = run.null_of([payload()["passages"], [dict(passage(1, [0., 10.], [0., 10.], 0), motif=None)]])
     assert null["transposition_count"] == [3, 1] and null["motif_excess"][-1] == -99. and run.upper_tail(3, [1, 1, 3]) == .5
     assert run.sign_test(0, 0) == 1. and abs(run.sign_test(0, 5)-.0625) < 1e-12
+
+
+def test_retry_message_uses_words_and_covers_every_code():
+    import re
+    source = (Path(__file__).resolve().parents[1]/"src/songpair_synthesis.py").read_text()
+    codes = set(re.findall(r'error\("(\w+)"', source)) | set(re.findall(r'code="(\w+)"', source))
+    assert codes-set(FEEDBACK) <= {"unknown_knowledge", "unknown_verdict"}  # excluded by the grammar
+    text = feedback([dict(code="finding_joins_one_kind_of_fact", detail=3), dict(code="plagiarism_claim", detail=None)])
+    assert "3번째" in text and "finding_joins" not in text
+
+
+def test_false_claims_of_one_transposition_are_counted():
+    say = lambda t: dict(findings=[], explanation=t)
+    different, equal = payload((-5, -3, 0)), payload()
+    assert false_same_shift(say("세 구간이 일정한 반음 폭으로 옮겨져 있다."), different) == 1
+    assert false_same_shift(say("세 구간의 옮겨진 폭이 서로 다르다. 가락은 짧다."), different) == 0
+    assert false_same_shift(say("세 구간이 일정한 반음 폭으로 옮겨져 있다."), equal) == 0
+
+
+def test_repeated_arms_differ_only_in_the_seed():
+    assert len({run.seed_of("pair08", a) for a in run.REPEATS}) == 3 and run.seed_of("pair08", "direct") == 20261232

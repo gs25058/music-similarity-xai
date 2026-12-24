@@ -21,10 +21,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from src.songpair_synthesis import (ARMS, DEV_CASES, PROTOCOL, build_facts, counterparts, flip_transposition,  # noqa: E402
+from src.songpair_synthesis import (ARMS, DEV_CASES, PROTOCOL, build_facts, counterparts, feedback, flip_transposition,  # noqa: E402
                                     measure, messages, response_schema, shared_motif, transposition_agreement, validate)
 
 PRIMARY = "think"
+REPEATS = ("think", "think2", "think3")  # same condition, other seeds
 FLAGGED = ("high_similarity", "review")
 FACTORS = (("harmony", "harmony"), ("accompaniment_bass", "accompaniment"))
 QUESTIONS = ("여러 근거를 이어 해석한 쪽(가/나/비슷)", "근거와 더 잘 맞는 쪽(가/나/비슷)", "검토에 더 도움이 되는 쪽(가/나/비슷)", "메모")
@@ -85,7 +86,7 @@ def context_of(passages, null):
         rows[p["evidence_id"]] = row
     a_to_many, b_to_many = counterparts(passages)
     by_count = {str(c): upper_tail(c, null["transposition_count"]) for c in (1, 2, 3)}
-    return dict(passages=rows, a_to_many=a_to_many, b_to_many=b_to_many,
+    return dict(passages=rows, a_to_many=a_to_many, b_to_many=b_to_many, counterparts_p=upper_tail(len(a_to_many)+len(b_to_many), null["counterparts"]),
                 transposition=dict(count=count, semitones=best, p=by_count.get(str(count)), p_by_count=by_count))
 
 
@@ -95,6 +96,7 @@ def null_of(pairs_of_passages):
     # a passage without a shared run of four notes counts as "nothing shared", not as missing
     null["motif_excess"] = [p["motif"]["excess"] if p["motif"] else -99. for p in flat if "motif" in p]
     null["transposition_count"] = [transposition_agreement(p)[0] for p in pairs_of_passages]
+    null["counterparts"] = [sum(map(len, counterparts(p))) for p in pairs_of_passages]
     return null
 
 
@@ -149,6 +151,11 @@ def context(args):
 def arm_payload(payload, arm):
     """Payload shown in this arm, or ``None`` when the arm does not apply to the case."""
     return flip_transposition(payload) if ARMS[arm][2] else payload
+
+
+def seed_of(cid, arm):
+    repeat = REPEATS.index(arm) if arm in REPEATS else 0
+    return 20261224+int(re.sub(r"\D", "", cid))+(1000 if cid.startswith("mismatch") else 0)+10000*repeat
 
 
 def read_rows(folder):
@@ -250,8 +257,7 @@ def answer(model, processor, data, payload, relations, thinking, budget, seed, d
         if validation["valid"]:
             break
         chat += [{"role": "assistant", "content": [{"type": "text", "text": raw}]},
-                 {"role": "user", "content": [{"type": "text", "text": "자동 점검에서 나온 문제를 고쳐 전체를 다시 쓰세요: "
-                                               + json.dumps(validation["errors"], ensure_ascii=False)}]}]
+                 {"role": "user", "content": [{"type": "text", "text": feedback(validation["errors"])}]}]
     return attempts
 
 
@@ -269,7 +275,7 @@ def worker(args):
     with (args.out/args.arm/f"progress_{args.slot}.jsonl").open("a") as stream:
         for cid in args.ids.split(","):
             payload = arm_payload(cases[cid]["payload"], args.arm)
-            seed = 20261224+int(re.sub(r"\D", "", cid))+(1000 if cid.startswith("mismatch") else 0)
+            seed = seed_of(cid, args.arm)
             attempts = answer(model, processor, data, payload, relations, thinking, args.think_tokens, seed, decoding)
             row = dict(case_id=cid, arm=args.arm, attempts=attempts,
                        metadata=dict(load=load, decoding=decoding, think_tokens=args.think_tokens if thinking else 0, seed=seed,
@@ -281,15 +287,39 @@ def worker(args):
 
 # ---- report ------------------------------------------------------------------------------------------------
 
+def usable(attempt):
+    return isinstance(attempt.get("response"), dict) and "explanation" in attempt["response"]
+
+
 def last_response(row):
     """The last attempt that is complete JSON; every case keeps an answer whether or not it passed the checks."""
-    values = [a["response"] for a in row["attempts"] if isinstance(a.get("response"), dict) and "explanation" in a["response"]]
+    values = [a["response"] for a in row["attempts"] if usable(a)]
     return values[-1] if values else None
 
 
 def agreement_rule(payload):
     """Rule without a language model: three passages, one transposition. Found on these data, so exploratory."""
     return len(payload["passages"]) == 3 and transposition_agreement(payload["passages"])[0] == 3
+
+
+def unusual_kinds_rule(payload):
+    """Two or more kinds of facts that are rare among unrelated pairs: what the prompt asks for, without a language model."""
+    return len({f["kind"] for f in build_facts(payload) if f["level"] == "rare"}) >= 2
+
+
+def arm_agrees(payload):
+    """Do all passages share one transposition? ``None`` with fewer than two passages."""
+    n = len(payload["passages"])
+    return transposition_agreement(payload["passages"])[0] == n if n > 1 else None
+
+
+def repeats(answers, cases):
+    """How far a verdict depends on the sampled thinking: agreement over seeds and the majority flag."""
+    keys = [k for k in cases if all(answers[a].get(k) for a in REPEATS)]
+    votes = {k: [answers[a][k]["verdict"] for a in REPEATS] for k in keys}
+    majority = {k: sum(v in FLAGGED for v in vs) >= 2 for k, vs in votes.items()}
+    return majority, dict(n=len(keys), same_verdict_in_all=sum(len(set(v)) == 1 for v in votes.values()),
+                          same_flag_in_all=sum(len({x in FLAGGED for x in v}) == 1 for v in votes.values()), majority_flags=flags(majority, cases))
 
 
 def sign_test(wins, losses):
@@ -338,6 +368,7 @@ def report(args):
         if not got:
             continue
         relations = ARMS[arm][0]
+        first = {k: rows[k]["attempts"][0]["response"] for k in got if usable(rows[k]["attempts"][0])}
         m = {k: measure(v, arm_payload(cases[k]["payload"], arm), relations) for k, v in got.items()}
         checks = {k: validate(v, arm_payload(cases[k]["payload"], arm), relations) for k, v in got.items()}
         codes = [e["code"] for c in checks.values() for e in {x["code"]: x for x in c["errors"]}.values()]
@@ -347,6 +378,9 @@ def report(args):
             cases_per_error={c: codes.count(c) for c in sorted(set(codes))},
             verdicts={v: sum(x["verdict"] == v for x in got.values()) for v in VERDICT_KO},
             flags=flags({k: v["verdict"] in FLAGGED for k, v in got.items()}, cases),
+            flags_before_retry=flags({k: v["verdict"] in FLAGGED for k, v in first.items()}, cases),
+            false_same_shift=dict(cases=sum(x["false_same_shift"] > 0 for x in m.values()),
+                                  of=sum(arm_agrees(arm_payload(cases[k]["payload"], arm)) is False for k in got)),
             restating_share=mean(x["restating_share"] for x in m.values()), numbers_per_explanation=mean(x["numbers"] for x in m.values()),
             findings=mean(x["findings"] for x in m.values()), findings_joining_kinds=mean(x["findings_joining_kinds"] for x in m.values()),
             cases_using_a_relation_fact=sum(x["uses_relation_fact"] for x in m.values()),
@@ -357,6 +391,7 @@ def report(args):
     flagged = {"v2": {k: v["verdict"] in FLAGGED for k, v in v2.items()},
                "v2_rule": {k: draft_response(v2_payloads[k])["verdict"] in FLAGGED for k in keep},
                "same_transposition_rule": {k: agreement_rule(cases[k]["payload"]) for k in keep},
+               "unusual_kinds_rule": {k: unusual_kinds_rule(cases[k]["payload"]) for k in keep},
                "v2_rule_or_same_transposition": {k: draft_response(v2_payloads[k])["verdict"] in FLAGGED or agreement_rule(cases[k]["payload"]) for k in keep}}
     out["references"] = {k: flags(v, cases) for k, v in flagged.items()}
     statements = {k: [f["statement"] for f in facts_v2(v2_payloads[k])] for k in v2}
@@ -364,7 +399,8 @@ def report(args):
                                    numbers_per_explanation=mean(len(NUMBER.findall(v["explanation"])) for v in v2.values()))
     for arm, got in answers.items():
         flagged[arm] = {k: v["verdict"] in FLAGGED for k, v in got.items() if v}
-    for x, y in (("v2", PRIMARY), ("v2_rule_or_same_transposition", PRIMARY), ("same_transposition_rule", PRIMARY), ("direct", PRIMARY), ("nocontext", "direct")):
+    flagged["majority"], out["repeated_thinking"] = repeats(answers, cases)
+    for x, y in (("v2", PRIMARY), ("v2", "majority"), ("v2_rule_or_same_transposition", PRIMARY), ("same_transposition_rule", PRIMARY), ("unusual_kinds_rule", PRIMARY), ("direct", PRIMARY), ("nocontext", "direct")):
         if flagged[x] and flagged[y]:
             out["paired"][f"{x} -> {y}"] = paired(flagged[x], flagged[y], cases)
     out["reversed_transposition"] = flip_effect(answers["direct"], answers["flip"], cases)
@@ -378,7 +414,7 @@ def flip_effect(before, after, cases):
     "side" is where the model puts the transposition fact (same melody +1, chance -1, neither 0).
     """
     def side(value, payload):
-        fact = next(f["id"] for f in build_facts(payload) if f["kind"] == "transposition_agreement")
+        fact = next(f["id"] for f in build_facts(payload) if f["kind"] == "transposition")
         return (fact in value["same_melody_facts"])-(fact in value["chance_facts"])
     order = {"low_similarity": 0, "insufficient_evidence": 1, "review": 2, "high_similarity": 3}
     out = {}
@@ -439,7 +475,7 @@ def show(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("command", choices=["context", "run", "worker", "show", "report", "sheet"])
-    p.add_argument("--out", type=Path, default=Path("results/synthesis_20261224"))
+    p.add_argument("--out", type=Path, default=Path("results/synthesis_20261224b"))
     p.add_argument("--cases", type=Path, help="default: OUT/cases_v3.json")
     p.add_argument("--v2-cases", type=Path, default=Path("results/final_20261223/cases_v2.json"))
     p.add_argument("--v2-dir", type=Path, default=Path("results/final_20261223/v2"))
@@ -452,7 +488,7 @@ def main():
     p.add_argument("--qwen-python", default=".venv-qwen/bin/python")
     p.add_argument("--model-key", default="qwen4b")
     p.add_argument("--device", default="cuda")
-    p.add_argument("--think-tokens", type=int, default=2500)
+    p.add_argument("--think-tokens", type=int, default=12000)
     p.add_argument("--dev-only", action="store_true", help="run/show: only the four cases used to try the prompt")
     p.add_argument("--ids", default="", help="worker: cases of this process")
     p.add_argument("--slot", default="0", help="worker: number of the progress file")
