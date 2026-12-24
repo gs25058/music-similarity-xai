@@ -4,11 +4,16 @@
 #   GPUS=0,1 bash scripts/synthesis_run.sh all      think, direct, flip, nocontext, packing after each
 #   (single stages: context | think | direct | flip | nocontext | report | pack)
 # A stopped stage continues when it is started again.
+# RUNNER=vllm (default) decodes all cases of an arm together on the first GPU of GPUS (scripts/synthesis_vllm.py, .venv-vllm).
+# RUNNER=transformers is the original one-case-at-a-time runner over all GPUS. Do not mix them inside one arm.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=results/synthesis_20261224
 PY=${PY:-.venv/bin/python}
 QPY=${QPY:-.venv-qwen/bin/python}
+VPY=${VPY:-.venv-vllm/bin/python}
+RUNNER=${RUNNER:-vllm}
+THINK_TOKENS=${THINK_TOKENS:-2500}
 mkdir -p "$OUT"
 
 check_gpus() {
@@ -28,7 +33,11 @@ arm() {  # name, extra run options
   local name=$1; shift
   context
   check_gpus
-  $PY scripts/synthesis_qwen.py run --arm "$name" --out "$OUT" --gpus "$GPUS" --qwen-python "$QPY" "$@"
+  if [ "$RUNNER" = vllm ]; then
+    CUDA_VISIBLE_DEVICES=${GPUS%%,*} $VPY scripts/synthesis_vllm.py --arms "$name" --out "$OUT" --think-tokens "$THINK_TOKENS" "$@"
+    return
+  fi
+  $PY scripts/synthesis_qwen.py run --arm "$name" --out "$OUT" --gpus "$GPUS" --qwen-python "$QPY" --think-tokens "$THINK_TOKENS" "$@"
 }
 
 report() {
@@ -41,11 +50,14 @@ pack() { tar czf "$OUT.tar.gz" "$OUT"; ls -lh "$PWD/$OUT.tar.gz"; }
 case "${1:-}" in
   context) context ;;
   smoke)
-    for a in think direct; do arm "$a" --dev-only; $PY scripts/synthesis_qwen.py show --arm "$a" --out "$OUT" --dev-only; done
+    [ "$RUNNER" = vllm ] && arm think,direct --dev-only  # one model load; the loop below then finds nothing to run
+    for a in think direct; do [ "$RUNNER" = vllm ] || arm "$a" --dev-only; $PY scripts/synthesis_qwen.py show --arm "$a" --out "$OUT" --dev-only; done
     pack ;;
   think|direct|flip|nocontext) arm "$1" ;;
-  all) for a in think direct flip nocontext; do bash "$0" "$a"; bash "$0" report; bash "$0" pack; done ;;
+  all)
+    [ "$RUNNER" = vllm ] && { arm think,direct,flip,nocontext; report; pack; exit; }
+    for a in think direct flip nocontext; do bash "$0" "$a"; bash "$0" report; bash "$0" pack; done ;;
   report) report ;;
   pack) pack ;;
-  *) sed -n 2,7p "$0"; exit 1 ;;
+  *) sed -n 2,9p "$0"; exit 1 ;;
 esac
