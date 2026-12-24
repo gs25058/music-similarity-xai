@@ -106,6 +106,8 @@ def test_validation():
     assert "finding_joins_one_kind_of_fact" in codes(findings=[dict(fact_ids=ids(p, "passage_melody")[:2], knowledge_id="K6", inference="가")]*2)
     assert "number_not_in_input" in codes(explanation=good["explanation"]+" 곡 B의 777초도 듣는다.")
     assert "internal_label_in_prose" in codes(explanation=good["explanation"]+" F03을 참고한다.")
+    assert "not_korean" in codes(explanation="The songs share a melody. It moves by two steps. Listen to song A first.")
+    assert "not_korean" in codes(explanation=good["explanation"]+" 음정 scale이 닮았다.")
     assert "plagiarism_claim" in codes(explanation=good["explanation"]+" 이 곡은 표절이다.")
     assert "plagiarism_claim" not in codes(explanation=good["explanation"]+" 표절인지는 판단하지 않는다.")
     assert validate(dict(verdict="review"), p)["errors"][0]["code"] == "response_fields"
@@ -147,7 +149,7 @@ def test_report_and_sheet_on_stub_outputs(tmp_path, capsys):
     assert out["repeated_thinking"]["same_verdict_in_all"] == 6 and out["arms"]["think"]["false_same_shift"] == dict(cases=3, of=3)
     run.sheet(args)
     text = (tmp_path/"preference_rating.csv").read_text(encoding="utf-8-sig")
-    assert "E001" not in text and "v2" not in text and "구간 1 구간은 추가 검토 필요" in text and "pair08" not in text
+    assert "E001" not in text and "v2" not in text and "구간 1 구간은 추가 검토 필요" in text and "설명 다" in text and "pair08" not in text
     capsys.readouterr()
 
 

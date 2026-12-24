@@ -8,12 +8,13 @@
 # RUNNER=transformers is the original one-case-at-a-time runner over all GPUS. Do not mix them inside one arm.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-OUT=results/synthesis_20261224b  # second prompt; synthesis_20261224 holds the first trial
+OUT=results/synthesis_20261224c  # third prompt; earlier trials: synthesis_20261224, synthesis_20261224b
+SAME_CASES=results/synthesis_20261224b  # its measurements are unchanged, only the prompt and the checks differ
 PY=${PY:-.venv/bin/python}
 QPY=${QPY:-.venv-qwen/bin/python}
 VPY=${VPY:-.venv-vllm/bin/python}
 RUNNER=${RUNNER:-vllm}
-THINK_TOKENS=${THINK_TOKENS:-12000}
+THINK_TOKENS=${THINK_TOKENS:-16000}
 mkdir -p "$OUT"
 
 check_gpus() {
@@ -24,6 +25,9 @@ check_gpus() {
 }
 
 context() {
+  if [ ! -f "$OUT/cases_v3.json" ] && [ -f "$SAME_CASES/cases_v3.json" ]; then
+    cp "$SAME_CASES/relation_null.json" "$SAME_CASES/cases_v3.json" "$OUT/"
+  fi
   [ -f "$OUT/cases_v3.json" ] && return
   check_gpus
   CUDA_VISIBLE_DEVICES=${GPUS%%,*} $PY scripts/synthesis_qwen.py context --out "$OUT"

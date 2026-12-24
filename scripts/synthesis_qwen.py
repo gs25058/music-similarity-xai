@@ -4,7 +4,7 @@ context: add relations between passages to the v2 payloads, with rates over the 
 run:     one arm over all cases, one worker per GPU; run it again to continue after an interruption
 show:    print the readable part of finished cases
 report:  arms against each other, against v2 and against rules without a language model
-sheet:   blinded pairs of explanations (v2 and v3 of the same songs) for human preference
+sheet:   blinded explanations of the same songs (v2, v3 with and without thinking) for people to rank
 """
 import argparse
 import contextlib
@@ -28,7 +28,8 @@ PRIMARY = "think"
 REPEATS = ("think", "think2", "think3")  # same condition, other seeds
 FLAGGED = ("high_similarity", "review")
 FACTORS = (("harmony", "harmony"), ("accompaniment_bass", "accompaniment"))
-QUESTIONS = ("여러 근거를 이어 해석한 쪽(가/나/비슷)", "근거와 더 잘 맞는 쪽(가/나/비슷)", "검토에 더 도움이 되는 쪽(가/나/비슷)", "메모")
+RANKED = ("v2", PRIMARY, "direct")
+QUESTIONS = ("여러 근거를 이어 해석한 순서(예: 나>가>다)", "근거와 잘 맞는 순서", "읽기 쉽고 자연스러운 순서", "검토에 도움이 되는 순서", "메모")
 VERDICT_KO = dict(high_similarity="유사성 높음", review="추가 검토 필요", low_similarity="유사성 낮음", insufficient_evidence="판단 보류")
 
 
@@ -379,6 +380,8 @@ def report(args):
             verdicts={v: sum(x["verdict"] == v for x in got.values()) for v in VERDICT_KO},
             flags=flags({k: v["verdict"] in FLAGGED for k, v in got.items()}, cases),
             flags_before_retry=flags({k: v["verdict"] in FLAGGED for k, v in first.items()}, cases),
+            verdict_changed_by_retry=sum(first[k]["verdict"] != got[k]["verdict"] for k in first),
+            cases_speaking_of_intent=sum(x["speaks_of_intent"] for x in m.values()),
             false_same_shift=dict(cases=sum(x["false_same_shift"] > 0 for x in m.values()),
                                   of=sum(arm_agrees(arm_payload(cases[k]["payload"], arm)) is False for k in got)),
             restating_share=mean(x["restating_share"] for x in m.values()), numbers_per_explanation=mean(x["numbers"] for x in m.values()),
@@ -439,26 +442,25 @@ def readable(text):
 
 
 def sheet(args):
-    """Cases are drawn by group before looking at the answers; only cases answered in both versions can be used."""
+    """Cases are drawn by group before looking at the answers; only cases answered in every version can be used."""
     cases = {c["case_id"]: c for c in json.loads(args.cases.read_text())}
-    old, new = ({k: last_response(r) for k, r in read_rows(d).items()} for d in (args.v2_dir, args.out/PRIMARY))
+    texts = {name: {k: last_response(r) for k, r in read_rows(args.v2_dir if name == "v2" else args.out/name).items()} for name in RANKED}
     rng = random.Random(20261224)
-    groups = [[k for k in sorted(cases) if test(cases[k]) and k not in DEV_CASES and old.get(k) and new.get(k)]
+    groups = [[k for k in sorted(cases) if test(cases[k]) and k not in DEV_CASES and all(t.get(k) for t in texts.values())]
               for test in (lambda c: c["relation"] == "plag", lambda c: c["relation"] == "remake", lambda c: c["kind"] == "mismatched_pair")]
     chosen = [k for g in groups for k in rng.sample(g, min(args.rate//3, len(g)))]
     rng.shuffle(chosen)
     rating, key = [], []
     for n, k in enumerate(chosen, 1):
-        pair = [("v2", old[k]), ("v3", new[k])]
-        rng.shuffle(pair)
-        text = [f"[{VERDICT_KO[v['verdict']]}] {readable(v['explanation'])}" for _, v in pair]
+        order = rng.sample(RANKED, len(RANKED))
+        text = [f"[{VERDICT_KO[texts[x][k]['verdict']]}] {readable(texts[x][k]['explanation'])}" for x in order]
         rating.append([n, "\n".join(f["statement"] for f in build_facts(cases[k]["payload"])), *text]+[""]*len(QUESTIONS))
-        key.append([n, k, pair[0][0], pair[1][0]])
-    for name, head, body in (("preference_rating.csv", ("번호", "측정된 근거", "설명 가", "설명 나")+QUESTIONS, rating),
-                             ("preference_key.csv", ("번호", "case_id", "가", "나"), key)):
+        key.append([n, k, *order])
+    for name, head, body in (("preference_rating.csv", ("번호", "측정된 근거", "설명 가", "설명 나", "설명 다")+QUESTIONS, rating),
+                             ("preference_key.csv", ("번호", "case_id", "가", "나", "다"), key)):
         with (args.out/name).open("w", encoding="utf-8-sig", newline="") as f:
             csv.writer(f).writerows([head]+body)
-    print(f"{len(rating)} pairs -> {args.out/'preference_rating.csv'} (keep the key away from raters)")
+    print(f"{len(rating)} song pairs -> {args.out/'preference_rating.csv'} (keep the key away from raters)")
 
 
 def show(args):
@@ -475,7 +477,7 @@ def show(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("command", choices=["context", "run", "worker", "show", "report", "sheet"])
-    p.add_argument("--out", type=Path, default=Path("results/synthesis_20261224b"))
+    p.add_argument("--out", type=Path, default=Path("results/synthesis_20261224c"))
     p.add_argument("--cases", type=Path, help="default: OUT/cases_v3.json")
     p.add_argument("--v2-cases", type=Path, default=Path("results/final_20261223/cases_v2.json"))
     p.add_argument("--v2-dir", type=Path, default=Path("results/final_20261223/v2"))
@@ -488,7 +490,7 @@ def main():
     p.add_argument("--qwen-python", default=".venv-qwen/bin/python")
     p.add_argument("--model-key", default="qwen4b")
     p.add_argument("--device", default="cuda")
-    p.add_argument("--think-tokens", type=int, default=12000)
+    p.add_argument("--think-tokens", type=int, default=16000)
     p.add_argument("--dev-only", action="store_true", help="run/show: only the four cases used to try the prompt")
     p.add_argument("--ids", default="", help="worker: cases of this process")
     p.add_argument("--slot", default="0", help="worker: number of the progress file")

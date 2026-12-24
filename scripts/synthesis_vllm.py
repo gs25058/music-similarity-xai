@@ -23,12 +23,14 @@ from src.songpair_synthesis import ARMS, DEV_CASES, feedback, messages, response
 from synthesis_qwen import arm_payload, read_rows, seed_of  # noqa: E402
 
 DECODING = dict(prose_filter="korean", repetition_penalty=1.05, max_new_tokens=2600, max_retries=1)  # as in synthesis_qwen.worker
-# PROSE_ALPHABET of qwen_decoding.py without the quote and the backslash, which cannot occur inside its strings either
-PROSE = r"[ !#-\[\]-~가-힣ㄱ-ㆎ·‘’“”…—]"
+# PROSE_ALPHABET of qwen_decoding.py without the quote, the backslash, "_" and every Latin letter except the song names
+# A and B. One of twelve trial answers was entirely in English and one quoted field names; the grammar now rules both out
+# without a retry, which would replace a verdict reached after thinking.
+PROSE = r"[ !#-@AB\[\]^`{-~가-힣ㄱ-ㆎ·‘’“”…—]"
 
 
 def with_alphabet(schema):
-    """The schema with every free string limited to the Korean prose alphabet; its length moves into the pattern."""
+    """The schema with every free string limited to Korean prose; its length moves into the pattern."""
     if isinstance(schema, list):
         return [with_alphabet(x) for x in schema]
     if not isinstance(schema, dict):
@@ -114,9 +116,9 @@ def run_arm(llm, tok, cases, ids, arm, args, emit):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--arms", default="think,direct,flip,nocontext,think2,think3")
-    p.add_argument("--out", type=Path, default=Path("results/synthesis_20261224b"))
+    p.add_argument("--out", type=Path, default=Path("results/synthesis_20261224c"))
     p.add_argument("--dev-only", action="store_true")
-    p.add_argument("--think-tokens", type=int, default=12000)
+    p.add_argument("--think-tokens", type=int, default=16000)
     p.add_argument("--model-key", default="qwen4b")
     p.add_argument("--batch", type=int, default=128, help="cases decoded together")
     args = p.parse_args()
@@ -147,7 +149,7 @@ def main():
     from vllm import LLM
     parallel_grammar()
     started = time.perf_counter()
-    llm = LLM(model=spec["local_dir"], dtype="bfloat16", max_model_len=20480, max_num_seqs=max(args.batch, 129), gpu_memory_utilization=.85,
+    llm = LLM(model=spec["local_dir"], dtype="bfloat16", max_model_len=24576, max_num_seqs=max(args.batch, 129), gpu_memory_utilization=.85,
               generation_config="vllm", limit_mm_per_prompt=dict(image=0, video=0), seed=0,
               structured_outputs_config=dict(backend="guidance", disable_any_whitespace=True))
     tok = llm.get_tokenizer()

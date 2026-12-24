@@ -288,7 +288,8 @@ SYSTEM = """당신은 두 노래의 측정 결과를 받아, 사람 검토자에
 - 숫자는 들어 볼 시각이나 반음 수처럼 꼭 필요한 것만, 입력에 있는 값으로 쓰세요.
 - 입력에 없는 사실(가수, 장르, 가사, 발표 시기, 코드 이름)을 지어내지 마세요. 짐작은 짐작이라고 쓰세요.
 - 옮겨진 폭이 같다고 쓰기 전에 구간별 폭을 다시 확인하세요.
-- 표절인지 아닌지는 판단하지 마세요. 억지로 닮은 점을 만들지 마세요.
+- 표절인지 아닌지는 판단하지 마세요. 베꼈는지, 일부러 그랬는지, 복제나 차용인지도 이 측정으로는 알 수 없으니 쓰지 마세요. 억지로 닮은 점을 만들지 마세요.
+- 생각은 어느 언어로 해도 되지만 JSON 안의 문장은 모두 한국어로 쓰세요. 음악을 전공하지 않은 사람도 아는 쉬운 말로 쓰고, 영어를 그대로 옮긴 말이나 새로 만든 낱말은 쓰지 마세요. 영문자는 곡 이름인 A와 B에만 씁니다.
 
 아래 모양의 JSON 하나만, 이 순서대로 출력하세요.
 {"findings":[{"fact_ids":["F..","F.."],"knowledge_id":"K.","inference":"..."}],"same_melody_facts":["F.."],"chance_facts":["F.."],"verdict":"...","listen_first":{"passage":"1","what_to_check":"..."},"explanation":"..."}"""
@@ -319,6 +320,8 @@ def response_schema(payload, relations=True):
 NUMBER = re.compile(r"(?<![A-Za-z0-9#.])\d+(?:\.\d+)?")
 LABEL = re.compile(r"(?<![A-Za-z0-9])(?:F\d{2}|K\d|E00\d|p\s*(?:값|=)|review|[a-z]+_[a-z_]+)(?![A-Za-z0-9])")  # Hangul counts as \w, so \b would miss "F03을"
 ACCUSATION = re.compile(r"표절(?:입니다|이다|로 판단|로 볼 수 있|이 맞|에 해당|했|한 것)")
+FOREIGN = re.compile(r"[A-Za-z]{2,}|[C-Zc-z]")  # one trial answer was written in English; only the song names A and B need Latin letters
+INTENT = re.compile(r"의도|일부러|베낀|베꼈|베껴|복제|차용|도용|모방")
 SENTENCE = re.compile(r"(?<=[.?!])\s+")
 
 
@@ -382,6 +385,8 @@ def validate(value, payload, relations=True):
     labels = sorted(set(LABEL.findall(prose)))
     if labels:
         error("internal_label_in_prose", labels[:5])
+    if FOREIGN.search(re.sub(LABEL, " ", prose)):
+        error("not_korean")
     if ACCUSATION.search(prose):
         error("plagiarism_claim")
     n = len([s for s in SENTENCE.split(value["explanation"].strip()) if s])
@@ -399,6 +404,7 @@ FEEDBACK = dict(
     verdict_without_unusual_likeness="same_melody_facts에 무관한 두 곡에서 드물거나 가끔만 나오는 닮음이 하나도 없습니다. 그런 사실이 정말 있는지 다시 보고, 없으면 verdict와 설명을 그에 맞게 고치세요.",
     number_not_in_input="입력에 없는 숫자 {0}을 썼습니다.",
     internal_label_in_prose="문장에 내부 기호 {0}를 썼습니다. 우리말로 풀어 쓰세요.",
+    not_korean="문장에 영어가 섞여 있습니다. 모두 한국어로 쓰세요. 영문자는 곡 이름 A와 B에만 씁니다.",
     plagiarism_claim="표절 여부를 판단하는 표현을 빼세요.",
     explanation_length="explanation이 {0}문장입니다. 5문장 안팎으로 쓰세요.",
     json_parse_failure="JSON이 끝나지 않았습니다. 더 짧게 쓰세요.")
@@ -431,6 +437,7 @@ def measure(value, payload, relations=True):
     return dict(restating_share=restating_share(value["explanation"], [f["statement"] for f in facts.values()]),
                 numbers=len(NUMBER.findall(value["explanation"])), findings=len(kinds),
                 findings_joining_kinds=sum(len(k) >= 2 for k in kinds), kinds_joined=len(set().union(*kinds)) if kinds else 0,
+                speaks_of_intent=bool(INTENT.search(" ".join([x["inference"] for x in value["findings"]]+[value["explanation"]]))),
                 false_same_shift=false_same_shift(value, payload),
                 uses_relation_fact=bool(set().union(*kinds, same) & set(RELATION_KINDS)),
                 knowledge_ids=sorted({x["knowledge_id"] for x in value["findings"]}))

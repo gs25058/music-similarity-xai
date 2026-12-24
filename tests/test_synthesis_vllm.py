@@ -1,5 +1,6 @@
 """The batched runner must accept exactly the prose characters and lengths of the original decoder (no GPU, no vLLM)."""
 import re
+import string
 import sys
 from pathlib import Path
 
@@ -9,9 +10,9 @@ from qwen_decoding import PROSE_ALPHABET  # noqa: E402
 from synthesis_vllm import PROSE, with_alphabet  # noqa: E402
 
 
-def test_same_alphabet_as_the_original_decoder():
+def test_alphabet_is_the_original_one_without_foreign_letters():
     one = re.compile(PROSE)
-    assert {chr(i) for i in range(0x10000) if one.fullmatch(chr(i))} == set(PROSE_ALPHABET)-set('"\\')
+    assert {chr(i) for i in range(0x10000) if one.fullmatch(chr(i))} == set(PROSE_ALPHABET)-set('"\\_')-(set(string.ascii_letters)-set("AB"))
 
 
 def test_length_limits_move_into_the_pattern_and_enums_stay():
