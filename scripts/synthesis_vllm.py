@@ -130,10 +130,10 @@ def main():
         if other:
             raise SystemExit(f"{arm} already holds rows of another runner {other}; move them away first")
         budget = args.think_tokens if ARMS[arm][1] else 0
-        stale = [k for k, r in done.items() if r["metadata"]["think_tokens"] != budget or
+        stale = [k for k, r in done.items() if r["metadata"]["think_tokens"] != budget or r["metadata"]["decoding"] != DECODING or
                  r["metadata"]["prompt_sha256"] != digest(messages(arm_payload(cases[k]["payload"], arm), ARMS[arm][0]))]
         if stale:
-            raise SystemExit(f"{arm} holds {len(stale)} rows of another prompt or thinking budget; move {args.out/arm} away first")
+            raise SystemExit(f"{arm} holds {len(stale)} rows of another prompt, thinking budget or decoding; move {args.out/arm} away first")
         ids = [k for k, c in cases.items() if k not in done and arm_payload(c["payload"], arm) and (not args.dev_only or k in DEV_CASES)]
         ids.sort(key=lambda k: k not in DEV_CASES)
         print(f"{arm}: {len(done)} done, {len(ids)} to run", flush=True)
