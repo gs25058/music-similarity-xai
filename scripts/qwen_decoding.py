@@ -47,10 +47,11 @@ def build_tokenizer_data(tokenizer, prose_filter="korean", forbid_numeric_prose=
     return data
 
 
-def build_schema_decoder(tokenizer_data,schema,prose_filter="korean"):
+def build_schema_decoder(tokenizer_data,schema,prose_filter="korean",field_order=False):
     from lmformatenforcer import JsonSchemaParser,CharacterLevelParserConfig
     from lmformatenforcer.integrations.transformers import build_transformers_prefix_allowed_tokens_fn
-    config=CharacterLevelParserConfig()
+    # field_order: the model must write the fields in schema order, e.g. findings before the verdict.
+    config=CharacterLevelParserConfig(force_json_field_order=field_order)
     # The unrestricted condition uses the complete Unicode scalar range so
     # partial UTF-8 tokens cannot enter a parser with a narrower alphabet.
     config.alphabet=PROSE_ALPHABET if prose_filter=="korean" else "".join(chr(i) for i in range(0x110000) if not 0xD800<=i<=0xDFFF)

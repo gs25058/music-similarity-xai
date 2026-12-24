@@ -88,11 +88,11 @@ def mask_titles(payload):
     return {**payload, "songs": songs}
 
 
-def build(args):
+def load_scorer(args):
+    """(songs, scorer, names of songs with features) of the frozen melody encoder and factor heads."""
     import torch
     from factor_songpair import FactorScorer
-    from songpair_eval import Songs, normalise, route_matrix
-    from src.key_elements import NgramCorpus, salience, track_to_notes
+    from songpair_eval import Songs
     from src.melody_encoder import EquivariantMelodyEncoder
     from src.model import FactorModel
     torch.set_num_threads(8)
@@ -106,8 +106,13 @@ def build(args):
     heads = {f: model.heads[f].to(dev).eval() for f in ("rhythm", "harmony", "accompaniment_bass")}
     fd = Path(args.features)
     songs = Songs(fd, enc, heads["rhythm"], dev)
-    scorer = FactorScorer(songs, heads, fd, dev)
-    have = {f.stem for f in fd.glob("*.npz")}
+    return songs, FactorScorer(songs, heads, fd, dev), {f.stem for f in fd.glob("*.npz")}
+
+
+def build(args):
+    from songpair_eval import normalise, route_matrix
+    from src.key_elements import NgramCorpus, salience, track_to_notes
+    songs, scorer, have = load_scorer(args)
     vid = lambda u: re.search(r"(?:v=|youtu\.be/)([\w-]{11})", u).group(1)
     pairs = {}
     for r in csv.DictReader(open(args.csv, encoding="utf-8")):
