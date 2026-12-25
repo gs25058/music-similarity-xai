@@ -13,9 +13,9 @@ rag/
   cards/doctrine/   실무 지침 카드 1개(미국 저작권청 Compendium 제800장).
   cards/concept/    음악학·판단 규칙 개념 카드 18개. Claude가 생성했다.
   eval_registry/    평가 세트의 곡 쌍 목록(제목만). 누수 검사에 쓴다.
-src/rag_corpus.py   카드 로드, 검증, 누수 필터, BM25 검색, JSONL 내보내기
-scripts/rag_corpus.py  validate / status / build / search 명령
-tests/test_rag_corpus.py
+src/explain/rag_corpus.py      카드 로드, 검증, 누수 필터, BM25 검색, JSONL 내보내기
+src/explain/rag_context.py     곡 쌍의 사실로 질의를 만들어 검색
+scripts/explain/rag_corpus.py  validate / status / build / search 명령
 ```
 
 ## 출처 원칙
@@ -91,15 +91,15 @@ tests/test_rag_corpus.py
 ## 사용법
 
 ```bash
-python scripts/rag_corpus.py validate
-python scripts/rag_corpus.py status
-python scripts/rag_corpus.py search "코드 진행은 같고 가락은 다르다" --policy strict
-python scripts/rag_corpus.py search "짧은 훅 일치" --work-a "곡 A" --work-b "곡 B" --policy none
-python scripts/rag_corpus.py build --out results/rag/cards.jsonl --policy strict
+python -m scripts.explain.rag_corpus validate
+python -m scripts.explain.rag_corpus status
+python -m scripts.explain.rag_corpus search "코드 진행은 같고 가락은 다르다" --policy strict
+python -m scripts.explain.rag_corpus search "짧은 훅 일치" --work-a "곡 A" --work-b "곡 B" --policy none
+python -m scripts.explain.rag_corpus build --out results/rag/cards.jsonl --policy strict
 ```
 
 ```python
-from src.rag_corpus import load_cards, retrievable, chunks, BM25
+from src.explain.rag_corpus import load_cards, retrievable, chunks, BM25
 pool = retrievable(load_cards(), policy="strict", query_works=[title_a, title_b])
 hits = BM25(chunks(pool)).search(query, k=3, factors=["harmony"])
 # hits[i]["chunk_id"]를 근거 ID(E001…)·사건 정보 ID(F001…)와 구분되는 지식 인용 ID로 프롬프트에 넣는다.
@@ -110,13 +110,13 @@ hits = BM25(chunks(pool)).search(query, k=3, factors=["harmony"])
 ## 곡 쌍 판단(songpair_reasoning_v1)에 연결
 
 ```bash
-python scripts/songpair_qwen.py run --rag off    --out-dir results/songpair_qwen/rag_off     # 기준선
-python scripts/songpair_qwen.py run --rag strict --out-dir results/songpair_qwen/rag_strict  # SMP 평가는 strict만
-python scripts/songpair_qwen.py report  --out-dir results/songpair_qwen/rag_strict
-python scripts/songpair_qwen.py compare --out-dir results/songpair_qwen/rag_off --compare-dir results/songpair_qwen/rag_strict
+python -m scripts.explain.songpair_qwen run --rag off    --out-dir results/songpair_qwen/rag_off     # 기준선
+python -m scripts.explain.songpair_qwen run --rag strict --out-dir results/songpair_qwen/rag_strict  # SMP 평가는 strict만
+python -m scripts.explain.songpair_qwen report  --out-dir results/songpair_qwen/rag_strict
+python -m scripts.explain.songpair_qwen compare --out-dir results/songpair_qwen/rag_off --compare-dir results/songpair_qwen/rag_strict
 ```
 
-- `src/rag_context.py`가 검색한다. 순서는 누수 필터(`retrievable`, 판단 중인 두 곡을 `query_works`로) → 제외된 카드의 ID나 사건 이름을 언급한 chunk 제거 → BM25다.
+- `src/explain/rag_context.py`가 검색한다. 순서는 누수 필터(`retrievable`, 판단 중인 두 곡을 `query_works`로) → 제외된 카드의 ID나 사건 이름을 언급한 chunk 제거 → BM25다.
 - 누수 등록부는 `rag/eval_registry`에 우리 평가용 SMP(`data/external/smp_dataset/smp_dataset.csv`, Hugging Face 판)를 코드에서 합친다. GitHub 판 등록부만으로는 Taurus / Stairway to Heaven 쌍이 잡히지 않는다. 카드 검증은 `rag/eval_registry`만 쓴다.
 - 질의는 고정된 음악 사실(`fact_catalog`)에서만 만든다. 곡 제목, 정답, 모델 출력은 쓰지 않는다. 요소마다 질의 하나로 서로 다른 카드에서 chunk 하나씩, 최대 `--rag-k`개를 가져온다.
 - 검색 결과는 프롬프트의 `knowledge` 구역에 들어가고, 모델은 `reasoning.knowledge_ids`로만 인용한다(입력에 들어간 chunk_id만 고를 수 있게 디코딩을 제약한다). 주장의 `evidence_ids`에는 넣을 수 없다. 검증기는 입력에 없는 chunk나 카드 ID를 인용하면 실패로 센다.
@@ -130,17 +130,5 @@ python scripts/songpair_qwen.py compare --out-dir results/songpair_qwen/rag_off 
    - `CASE-KR-2015-2013DA14828`: 국가법령정보센터 원문으로 판결요지 전문과 Q3(2차 자료)를 바꾼다. 곡명(“내 남자에게”, “Someday”, “호산나”)은 2차 자료 기준이다.
    - `CASE-US-2018-WILLIAMS-GAYE`: 2018년 7월 수정 판결과 문구가 같은지 확인한다.
    - `CASE-US-1946-ARNSTEIN`: 다툰 곡명을 채운다(지금은 누수 검사를 할 수 없어 경고가 난다).
-2. **개념 카드 검토.** 18개 모두 Claude가 원문 없이 썼다. 음악 이론 설명은 작곡·화성학을 아는 사람이, 법리 요약(`CONCEPT-INFRINGEMENT-FRAMEWORK`, `CONCEPT-COMPOSITION-VS-RECORDING`)은 법학을 아는 사람이 보는 것이 좋다. `CONCEPT-EVIDENCE-WEIGHING-RULES`는 `src/claims.py`, `src/song_reasoning.py`의 판단 정책과 충돌하지 않는지 확인한다.
+2. **개념 카드 검토.** 18개 모두 Claude가 원문 없이 썼다. 음악 이론 설명은 작곡·화성학을 아는 사람이, 법리 요약(`CONCEPT-INFRINGEMENT-FRAMEWORK`, `CONCEPT-COMPOSITION-VS-RECORDING`)은 법학을 아는 사람이 보는 것이 좋다. `CONCEPT-EVIDENCE-WEIGHING-RULES`는 높은 유사성에 리듬 일치를 요구하지만 파이프라인은 리듬을 근거로 쓰지 않으므로 맞춰야 한다.
 3. **검수 기록.** 확인한 인용문은 `verification: human_verified`, 카드 전체를 확인했으면 `review.status: human_reviewed`와 `review.reviewer`를 채운다. 검증기는 확인되지 않은 인용이 남은 카드를 `human_reviewed`로 둘 수 없게 막는다. `--reviewed-only`로 검수된 카드만 검색할 수 있다.
-
-## 더 넣으면 좋은 자료
-
-- 한국 하급심 음악 사건(SMP의 한국 곡 쌍과 겹치지 않는 사건)과 한국저작권위원회 감정 사례집. 판결문·감정서 원문이 있는 것만 넣는다.
-- 참조 말뭉치 기반 흔함 통계 카드(예: POP909 코드 n-gram 상위 목록). 이것은 생성이 아니라 계산으로 만든다.
-- Fantasy v. Fogerty(판례 40건과 SMP에 모두 있음)처럼 평가 쌍과 같은 사건은 넣어도 자동으로 검색에서 빠진다.
-
-## 논문·보고서 고지 예시
-
-> 판단 모델에 검색해 붙이는 지식 문서는 Claude(claude-opus-5-5)로 작성했다. 판례 문서는 공개 판결문에서 원문 문장을 뽑아 요약했고, 모든 인용문을 원문과 대조해 검수했다. 음악학 개념 문서는 Claude가 생성한 뒤 사람이 검수했다. 평가 세트(SMP, 판례 40건)와 같은 사건의 문서는 평가 중 검색 대상에서 제외했다.
-
-(검수를 마친 뒤의 문구다. 검수 전에는 “검수 예정”으로 고쳐 쓴다.)
