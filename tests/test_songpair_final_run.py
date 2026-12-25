@@ -1,18 +1,15 @@
 import json
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from songpair_qwen import mask_titles, mismatch_draw, read_progress, report  # noqa: E402
-from src.songpair_reasoning import draft_response, messages  # noqa: E402
-from tests.test_songpair_reasoning_v2 import payload  # noqa: E402
+from scripts.explain.songpair_qwen import mask_titles, mismatch_draw, read_progress, report
+from src.explain.reasoning import draft_response, messages
+from tests.test_reasoning_v2 import payload
 
 
 def make_pairs(n=63):
-    return {k: dict(a=f"a{k}", b=f"b{k}") for k in range(1, n+1)}
+    return {k: dict(a=f"a{k}", b=f"b{k}") for k in range(1, n + 1)}
 
 
 def test_first_ten_mismatches_equal_the_earlier_draw():
@@ -43,14 +40,31 @@ def test_report_reads_a_resumed_run(tmp_path):
     p = payload()
     good = draft_response(p)
     bad = {**good, "explanation": "유사도는 987입니다."}
-    row = lambda cid, resp, ok: json.dumps(dict(case_id=cid, success=ok, result=resp if ok else None,
-        validation=dict(automatic_errors=[]), attempts=[dict(response=resp, validation=dict(valid=ok))], metadata=dict(case_seconds=1.)))
-    (tmp_path/"progress_0.jsonl").write_text(row("x", good, True)+"\n"+row("y", bad, False)+"\n"+'{"case_id": "z", ')
+
+    def row(cid, resp, ok):
+        return json.dumps(
+            dict(
+                case_id=cid,
+                success=ok,
+                result=resp if ok else None,
+                validation=dict(automatic_errors=[]),
+                attempts=[dict(response=resp, validation=dict(valid=ok))],
+                metadata=dict(case_seconds=1.0),
+            )
+        )
+
+    (tmp_path / "progress_0.jsonl").write_text(
+        row("x", good, True) + "\n" + row("y", bad, False) + "\n" + '{"case_id": "z", '
+    )
     assert {r["case_id"] for r in read_progress(tmp_path)} == {"x", "y"}
-    cases = [dict(case_id="x", kind="annotated_pair", relation="plag", payload=p, evaluation_only=dict(annotations=[[50, 90]])),
-             dict(case_id="y", kind="mismatched_pair", relation=None, payload=p, evaluation_only=dict(annotations=[]))]
-    (tmp_path/"cases.json").write_text(json.dumps(cases))
-    report(SimpleNamespace(cases=tmp_path/"cases.json", out_dir=tmp_path))
-    s = json.loads((tmp_path/"report.json").read_text())["summary"]
+    cases = [
+        dict(
+            case_id="x", kind="annotated_pair", relation="plag", payload=p, evaluation_only=dict(annotations=[[50, 90]])
+        ),
+        dict(case_id="y", kind="mismatched_pair", relation=None, payload=p, evaluation_only=dict(annotations=[])),
+    ]
+    (tmp_path / "cases.json").write_text(json.dumps(cases))
+    report(SimpleNamespace(cases=tmp_path / "cases.json", out_dir=tmp_path))
+    s = json.loads((tmp_path / "report.json").read_text())["summary"]
     assert s["annotated_plag"]["with_number_not_in_input"] == 0 and s["mismatched"]["with_number_not_in_input"] == 1
     assert s["localisation"]["primary_claims_cite_annotated_passage"] == 1

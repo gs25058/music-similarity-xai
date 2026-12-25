@@ -1,23 +1,45 @@
 import textwrap
 
-from src.rag_corpus import (BM25, chunks, compute_leakage, load_cards, normalize_title, retrievable,
-                            title_matches, validate_cards)
+from src.explain.rag_corpus import (
+    BM25,
+    chunks,
+    compute_leakage,
+    load_cards,
+    normalize_title,
+    retrievable,
+    title_matches,
+    validate_cards,
+)
 
-REGISTRY = {"smp:1": ("Artist - Song One (Official Video)", "Other - Song Two"),
-            "yuan:1": ("Same Title", "Same Title")}
+REGISTRY = {"smp:1": ("Artist - Song One (Official Video)", "Other - Song Two"), "yuan:1": ("Same Title", "Same Title")}
 
 
 def card(tmp_path, cid, kind="case_law", works=None, body="## 개요\n내용 [Q1]", leakage=None, **extra):
-    front = dict(id=cid, doc_type=kind, title=cid, short_name=cid, citation="c", jurisdiction="j",
-                 decision_date="2020", works=works or [], outcome=dict(label="x"), summary_ko="요약",
-                 factors=["melody"], provenance=dict(authoring="claude_structured_from_source"),
-                 review=dict(status="needs_human_review"), leakage=leakage or dict(pair_links=[], song_links=[]),
-                 sources=[dict(id="S1", kind="primary_opinion", url="https://example.org", title="t")],
-                 quotes=[dict(id="Q1", source="S1", locator="p.1", text="quote", verification="tool_extracted_unverified")])
+    front = dict(
+        id=cid,
+        doc_type=kind,
+        title=cid,
+        short_name=cid,
+        citation="c",
+        jurisdiction="j",
+        decision_date="2020",
+        works=works or [],
+        outcome=dict(label="x"),
+        summary_ko="요약",
+        factors=["melody"],
+        provenance=dict(authoring="claude_structured_from_source"),
+        review=dict(status="needs_human_review"),
+        leakage=leakage or dict(pair_links=[], song_links=[]),
+        sources=[dict(id="S1", kind="primary_opinion", url="https://example.org", title="t")],
+        quotes=[dict(id="Q1", source="S1", locator="p.1", text="quote", verification="tool_extracted_unverified")],
+    )
     front.update(extra)
     import yaml
+
     path = tmp_path / f"{cid}.md"
-    path.write_text("---\n" + yaml.safe_dump(front, allow_unicode=True) + "---\n" + textwrap.dedent(body), encoding="utf-8")
+    path.write_text(
+        "---\n" + yaml.safe_dump(front, allow_unicode=True) + "---\n" + textwrap.dedent(body), encoding="utf-8"
+    )
     return path
 
 
@@ -45,24 +67,47 @@ def test_validator_rejects_undeclared_leakage_and_missing_quotes(tmp_path):
 
 
 def test_concept_cards_cannot_name_held_out_cases(tmp_path):
-    card(tmp_path, "CASE-A", works=[dict(title="Song One"), dict(title="Song Two")],
-         leakage=dict(pair_links=["smp:1"], song_links=[]))
-    card(tmp_path, "CONCEPT-X", kind="concept", body="## 정의\nCASE-A 사건에서 보듯", sources=[], quotes=[],
-         provenance=dict(authoring="claude_generated"), related_cards=["CASE-A"])
+    card(
+        tmp_path,
+        "CASE-A",
+        works=[dict(title="Song One"), dict(title="Song Two")],
+        leakage=dict(pair_links=["smp:1"], song_links=[]),
+    )
+    card(
+        tmp_path,
+        "CONCEPT-X",
+        kind="concept",
+        body="## 정의\nCASE-A 사건에서 보듯",
+        sources=[],
+        quotes=[],
+        provenance=dict(authoring="claude_generated"),
+        related_cards=["CASE-A"],
+    )
     errors, _ = validate_cards(load_cards(tmp_path, REGISTRY), REGISTRY)
     assert any("held-out case" in e for e in errors)
     assert any("links held-out case card" in e for e in errors)
 
 
 def test_retrieval_policies_and_query_pair(tmp_path):
-    card(tmp_path, "CASE-A", works=[dict(title="Song One"), dict(title="Song Two")],
-         leakage=dict(pair_links=["smp:1"], song_links=[]))
-    card(tmp_path, "CASE-B", works=[dict(title="Song One"), dict(title="Unrelated")],
-         leakage=dict(pair_links=[], song_links=["smp:1"]))
+    card(
+        tmp_path,
+        "CASE-A",
+        works=[dict(title="Song One"), dict(title="Song Two")],
+        leakage=dict(pair_links=["smp:1"], song_links=[]),
+    )
+    card(
+        tmp_path,
+        "CASE-B",
+        works=[dict(title="Song One"), dict(title="Unrelated")],
+        leakage=dict(pair_links=[], song_links=["smp:1"]),
+    )
     card(tmp_path, "CASE-C", works=[dict(title="Alpha Song"), dict(title="Beta Song")])
     cards = load_cards(tmp_path, REGISTRY)
     assert validate_cards(cards, REGISTRY)[0] == []
-    ids = lambda xs: sorted(c["id"] for c in xs)
+
+    def ids(xs):
+        return sorted(c["id"] for c in xs)
+
     assert ids(retrievable(cards, "strict")) == ["CASE-C"]
     assert ids(retrievable(cards, "pair")) == ["CASE-B", "CASE-C"]
     assert ids(retrievable(cards, "none")) == ["CASE-A", "CASE-B", "CASE-C"]
@@ -72,7 +117,12 @@ def test_retrieval_policies_and_query_pair(tmp_path):
 
 
 def test_chunks_carry_cited_quotes_and_bm25_finds_them(tmp_path):
-    card(tmp_path, "CASE-C", works=[dict(title="Alpha Song")], body="## 판단\n하행 반음계는 공유 재료 [Q1]\n## 주의\n기타")
+    card(
+        tmp_path,
+        "CASE-C",
+        works=[dict(title="Alpha Song")],
+        body="## 판단\n하행 반음계는 공유 재료 [Q1]\n## 주의\n기타",
+    )
     cards = load_cards(tmp_path, REGISTRY)
     items = chunks(cards)
     assert [x["chunk_id"] for x in items] == ["CASE-C#1", "CASE-C#2"]
@@ -98,7 +148,9 @@ def test_repository_cards_are_valid_and_eval_cases_are_held_out():
 
 def test_export_handles_yaml_dates(tmp_path):
     import json
-    from src.rag_corpus import export_jsonl
+
+    from src.explain.rag_corpus import export_jsonl
+
     cards = load_cards()
     path = export_jsonl(retrievable(cards, "strict"), tmp_path / "cards.jsonl")
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]

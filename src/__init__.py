@@ -1,4 +1,5 @@
-"""Audio-first, evidence-grounded music similarity MVP."""
+"""Factor-wise music similarity with grounded explanations."""
+
 import os
 from pathlib import Path
 

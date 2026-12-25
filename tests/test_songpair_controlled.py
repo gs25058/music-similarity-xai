@@ -1,7 +1,17 @@
 import copy
 
-from src.songpair_controlled import (FACTORS, SIDED, build_cases, messages, response_schema, score_response, summarize,
-                                     target_verdict, template_response, unsupported_numbers)
+from src.explain.controlled import (
+    FACTORS,
+    SIDED,
+    build_cases,
+    messages,
+    response_schema,
+    score_response,
+    summarize,
+    target_verdict,
+    template_response,
+    unsupported_numbers,
+)
 
 CASES = build_cases()
 
@@ -33,14 +43,22 @@ def test_prompt_never_reveals_side_factor_or_target():
     for c in CASES:
         user = messages(c)[1]["content"][0]["text"]
         assert '"side"' not in user and '"factor"' not in user and c["target"] not in user and c["case_id"] not in user
-        assert set(response_schema(c)["properties"]["primary_fact_ids"]["items"]["enum"]) == {f["id"] for f in c["facts"]}
+        assert set(response_schema(c)["properties"]["primary_fact_ids"]["items"]["enum"]) == {
+            f["id"] for f in c["facts"]
+        }
 
 
 def test_template_passes_every_check_and_wrong_sides_are_caught():
     responses = {c["case_id"]: template_response(c) for c in CASES}
     summary, scores = summarize(CASES, responses)
-    assert all(s["verdict_matches_rule"] and s["key_facts_correct"] and not s["side_errors"] and not s["unsupported_numbers"]
-               and not s["accusation"] for s in scores.values())
+    assert all(
+        s["verdict_matches_rule"]
+        and s["key_facts_correct"]
+        and not s["side_errors"]
+        and not s["unsupported_numbers"]
+        and not s["accusation"]
+        for s in scores.values()
+    )
     for f in FACTORS:
         for v in summary["interventions"][f].values():
             assert v["count"] == v["n"]

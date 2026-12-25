@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Last experiments for the report (docs/FINAL_RUN_20261223.md). Run from the repository root on the GPU server.
-#   GPUS=0,1 bash scripts/final_run.sh collect      pack results that already exist (no GPU)
-#   GPUS=0,1 bash scripts/final_run.sh smoke        2 controlled cases on the first GPU
-#   GPUS=0,1 bash scripts/final_run.sh all          v2, then controlled, then v1 with masked titles, then pack
-#   (single stages: v2 | controlled | v1 | pack)    a stopped stage continues when it is started again
+# Verdict experiments with v1/v2 prompts and the controlled cases.
+#   GPUS=0,1 bash scripts/final_run.sh all       v2, controlled, v1, pack
+#   GPUS=0,1 bash scripts/final_run.sh smoke     two controlled cases
+#   stages: collect | v2 | controlled | v1 | pack
+# Stages resume from saved outputs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=results/final_20261223
@@ -21,16 +21,16 @@ check_gpus() {
 songpair() {  # name, extra build options
   local name=$1; shift
   check_gpus
-  [ -f "$OUT/cases_$name.json" ] || CUDA_VISIBLE_DEVICES=${GPUS%%,*} $PY scripts/songpair_qwen.py build --mask-titles --negatives 63 \
+  [ -f "$OUT/cases_$name.json" ] || CUDA_VISIBLE_DEVICES=${GPUS%%,*} $PY -m scripts.explain.songpair_qwen build --mask-titles --negatives 63 \
     --cases "$OUT/cases_$name.json" "$@"
-  $PY scripts/songpair_qwen.py run --cases "$OUT/cases_$name.json" --out-dir "$OUT/$name" --qwen-python "$QPY" --gpus "$GPUS"
-  $PY scripts/songpair_qwen.py report --cases "$OUT/cases_$name.json" --out-dir "$OUT/$name"
+  $PY -m scripts.explain.songpair_qwen run --cases "$OUT/cases_$name.json" --out-dir "$OUT/$name" --qwen-python "$QPY" --gpus "$GPUS"
+  $PY -m scripts.explain.songpair_qwen report --cases "$OUT/cases_$name.json" --out-dir "$OUT/$name"
 }
 
 controlled() {
   check_gpus
-  $QPY scripts/controlled_qwen.py build --out "$OUT/controlled"
-  CUDA_VISIBLE_DEVICES=${GPUS%%,*} $QPY scripts/controlled_qwen.py run --out "$OUT/controlled" "$@"
+  $QPY -m scripts.explain.controlled_qwen build --out "$OUT/controlled"
+  CUDA_VISIBLE_DEVICES=${GPUS%%,*} $QPY -m scripts.explain.controlled_qwen run --out "$OUT/controlled" "$@"
 }
 
 v2() { songpair v2 --protocol songpair_reasoning_v2; }
@@ -43,7 +43,6 @@ pack() {
 
 case "${1:-}" in
   collect)
-    # Reports, evidence tables and model outputs only: no audio, features or weights.
     { find results/songpair_qwen results/full/songpair results/full/smp -type f -size -20M \
       \( -name 'report*.json' -o -name 'compare*.json' -o -name 'cases*.json' -o -name 'progress*.jsonl' -o -name '*null*.json' \
          -o -name 'missed_plagiarism_listening.csv' \) -print0 || true; } | tar czf results/existing_20261223.tar.gz --null -T -
@@ -53,8 +52,8 @@ case "${1:-}" in
   smoke) controlled --limit 2; tail -n 2 "$OUT/controlled/outputs.jsonl" ;;
   v2) v2 ;;
   v1) v1 ;;
-  controlled) controlled; $QPY scripts/controlled_qwen.py report --out "$OUT/controlled"; $QPY scripts/controlled_qwen.py sheet --out "$OUT/controlled" ;;
+  controlled) controlled; $QPY -m scripts.explain.controlled_qwen report --out "$OUT/controlled"; $QPY -m scripts.explain.controlled_qwen sheet --out "$OUT/controlled" ;;
   all) bash "$0" v2; bash "$0" pack; bash "$0" controlled; bash "$0" pack; bash "$0" v1; bash "$0" pack ;;
   pack) pack ;;
-  *) sed -n 2,7p "$0"; exit 1 ;;
+  *) sed -n 2,6p "$0"; exit 1 ;;
 esac

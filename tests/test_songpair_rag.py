@@ -1,25 +1,39 @@
 import copy
 import json
-import sys
-from pathlib import Path
 
 import pytest
 
-from src.rag_context import CHUNK_ID_RE, LOCAL_SMP, build_queries, corpus_state, local_smp_registry, retrieve
-from src.rag_corpus import load_cards, retrievable
-from src.songpair_reasoning import draft_response, fact_catalog, messages, response_schema, validate_response
+from scripts.explain.songpair_qwen import attach_knowledge
+from src.explain.rag_context import LOCAL_SMP, build_queries, corpus_state, local_smp_registry, retrieve
+from src.explain.rag_corpus import load_cards, retrievable
+from src.explain.reasoning import (
+    CHUNK_ID_RE,
+    draft_response,
+    fact_catalog,
+    messages,
+    response_schema,
+    validate_response,
+)
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from songpair_qwen import attach_knowledge  # noqa: E402
 
-
-def payload(title_a="A", title_b="B", mel_p=.01, share=.8, reps=3, pct=80, harmony_p=.5):
+def payload(title_a="A", title_b="B", mel_p=0.01, share=0.8, reps=3, pct=80, harmony_p=0.5):
     rel = dict(validation={}, threshold={}, rarity_corpus={}, rhythm={})
-    return dict(protocol="songpair_reasoning_v1", songs=dict(a=dict(title=title_a), b=dict(title=title_b)),
-                pair=dict(melody=dict(p=mel_p), harmony=dict(p=harmony_p), accompaniment_bass=dict(p=.6)),
-                passages=[dict(evidence_id="E001", a=[10, 30], b=[40, 60], windows_above_unrelated_q95=share,
-                               salience=dict(repetitions=reps), rarity=dict(status="available", heldout_percentile=pct))],
-                reliability=rel)
+    return dict(
+        protocol="songpair_reasoning_v1",
+        songs=dict(a=dict(title=title_a), b=dict(title=title_b)),
+        pair=dict(melody=dict(p=mel_p), harmony=dict(p=harmony_p), accompaniment_bass=dict(p=0.6)),
+        passages=[
+            dict(
+                evidence_id="E001",
+                a=[10, 30],
+                b=[40, 60],
+                windows_above_unrelated_q95=share,
+                salience=dict(repetitions=reps),
+                rarity=dict(status="available", heldout_percentile=pct),
+            )
+        ],
+        reliability=rel,
+    )
 
 
 def with_knowledge(p, **kw):
@@ -31,8 +45,13 @@ def with_knowledge(p, **kw):
 needs_smp = pytest.mark.skipif(not LOCAL_SMP.exists(), reason="local SMP csv not present")
 
 # Our SMP pairs whose disputes have a case card in rag/cards (HF release titles).
-SMP_CASES = {32: "CASE-US-2018-WILLIAMS-GAYE", 33: "CASE-US-2020-SKIDMORE", 34: "CASE-US-1976-BRIGHT-TUNES",
-             40: "CASE-US-2022-GRAY", 57: "CASE-US-2000-THREE-BOYS"}
+SMP_CASES = {
+    32: "CASE-US-2018-WILLIAMS-GAYE",
+    33: "CASE-US-2020-SKIDMORE",
+    34: "CASE-US-1976-BRIGHT-TUNES",
+    40: "CASE-US-2022-GRAY",
+    57: "CASE-US-2000-THREE-BOYS",
+}
 
 
 @needs_smp
@@ -43,7 +62,7 @@ def test_evaluation_pair_never_retrieves_its_own_card(pair_number, card_id):
     # Even the deployment policy drops the card about the pair being judged.
     assert card_id not in {c["id"] for c in retrievable(cards, "none", query_works=[a, b])}
     for policy in ("strict", "pair", "none"):
-        for p in (payload(a, b), payload(a, b, mel_p=.6, share=.1, reps=0, pct=10, harmony_p=.01)):
+        for p in (payload(a, b), payload(a, b, mel_p=0.6, share=0.1, reps=0, pct=10, harmony_p=0.01)):
             k = with_knowledge(p, policy=policy, k=10)
             assert all(not x["chunk_id"].startswith(card_id + "#") for x in k["knowledge"])
             assert all(card_id not in x["text"] for x in k["knowledge"])  # nor a concept chunk citing it
@@ -66,7 +85,7 @@ def test_query_depends_only_on_music_facts():
     b["evaluation_only"] = dict(annotations=[[1, 2]])
     ka, kb = with_knowledge(a, policy="none"), with_knowledge(b, policy="none")
     assert ka["rag_meta"]["queries"] == kb["rag_meta"]["queries"]
-    assert build_queries(fact_catalog(payload(mel_p=.6, share=.1))) != build_queries(fact_catalog(payload()))
+    assert build_queries(fact_catalog(payload(mel_p=0.6, share=0.1))) != build_queries(fact_catalog(payload()))
     assert "Song One" not in json.dumps(ka["rag_meta"]["queries"], ensure_ascii=False)
 
 

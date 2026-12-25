@@ -1,3 +1,3 @@
-from .cli import main
+from src.cli import main
 
 main()
