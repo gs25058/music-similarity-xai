@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
+# Synthetic data, DSP features and a small training run; needs no weights or network.
 set -euo pipefail
-# Run from repository root. No external weights or network required.
 PYTHON=${PYTHON:-python}
 "$PYTHON" -m src synth --out data/synthetic
 "$PYTHON" -m src compare data/synthetic/insertion/test/song_a.wav data/synthetic/insertion/test/song_b.wav --out results/smoke/dsp_report.json

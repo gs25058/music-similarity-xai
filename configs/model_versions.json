@@ -41,5 +41,14 @@
     "license": "apache-2.0",
     "local_dir": "models/songformer_aux_config",
     "usage": "configuration only; no additional pretrained weights"
+  },
+  "qwen27b": {
+    "repo_id": "Qwen/Qwen3.8-27B",
+    "revision": "37561816e66b5b9153b1b64c10968c18c1e6f4a0",
+    "license": "apache-2.0",
+    "local_dir": "models/qwen27b",
+    "device_map": "auto",
+    "min_gpus": 2,
+    "max_memory_per_gpu": "44GiB"
   }
 }

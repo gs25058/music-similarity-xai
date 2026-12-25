@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
+# Factor heads, the ablation without prediction loss, and fine-tuning of the last two blocks.
 set -euo pipefail
-# Same backbone, data, seed and epoch budget for heads and ablation.
 MANIFEST=${1:?Usage: bash scripts/train_full.sh data/prepared/manifest.json}
 PYTHON=${PYTHON:-python}
 DEVICE=${DEVICE:-cuda}
